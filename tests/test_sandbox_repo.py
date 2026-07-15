@@ -36,6 +36,28 @@ class RepoSelection(unittest.TestCase):
             finally:
                 sandbox.remove(ticket["id"], sandbox.repo_for(ticket))
 
+    def test_human_retry_reuses_the_frozen_worktree(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "project"
+            repo.mkdir()
+            (repo / "base.txt").write_text("base", encoding="utf-8")
+            for args in (["init", "-q"], ["checkout", "-q", "-b", "main"],
+                         ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                         ["add", "-A"], ["commit", "-q", "-m", "init"]):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+            ticket = {"id": "RESUME-1", "spec": {"repo": str(repo)},
+                      "acceptance": [], "execution": {"resume_sandbox": True}}
+            try:
+                wt = sandbox.create(ticket["id"], repo)
+                (wt / "partial.txt").write_text("keep me", encoding="utf-8")
+                self.assertTrue(sandbox.resumable(ticket))
+                with mock.patch("orchestrator.sandbox.create") as fresh:
+                    self.assertEqual(sandbox.prepare(ticket), wt)
+                fresh.assert_not_called()
+                self.assertEqual((wt / "partial.txt").read_text(encoding="utf-8"), "keep me")
+            finally:
+                sandbox.remove(ticket["id"], repo)
+
 
 class StaleDebris(unittest.TestCase):
     def test_create_heals_an_interrupted_runs_leftovers(self):

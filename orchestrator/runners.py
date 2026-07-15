@@ -25,6 +25,7 @@ import urllib.request
 from pathlib import Path
 
 from . import agents_live
+from .commands import resolve_argv
 
 OPENAI_BASE = os.environ.get("AGENT_TRACKER_OPENAI_BASE", "https://api.openai.com/v1")
 OPENAI_KEY = os.environ.get("AGENT_TRACKER_OPENAI_KEY") or os.environ.get("OPENAI_API_KEY")
@@ -172,7 +173,10 @@ def _exec_tool(name: str, args: dict, worktree: Path,
                        "run": "python -m unittest discover -q", "timeout": 120}]
         output, code = [], 0
         for item in checks:
-            r = subprocess.run(item.get("argv") or item["run"],
+            command = item.get("argv") or item["run"]
+            if item.get("argv"):
+                command = resolve_argv(command, worktree)
+            r = subprocess.run(command,
                                shell=not bool(item.get("argv")), cwd=worktree,
                                capture_output=True, text=True, encoding="utf-8",
                                errors="replace", timeout=int(item.get("timeout") or 300))

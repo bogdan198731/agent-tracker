@@ -538,13 +538,19 @@ def reset(conn) -> None:
 
 def resolve(conn, ticket_id: str) -> None:
     """Human unblocks an escalated ticket: raise its budget and send it back to ready."""
-    with conn.cursor() as cur:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("select id, spec, execution from tickets where id = %s", (ticket_id,))
+        ticket = cur.fetchone()
+        if ticket is None:
+            raise ValueError(f"no such ticket: {ticket_id}")
+        resume = sandbox.resumable(ticket)
         cur.execute("""update tickets
                        set budget = budget || '{"tokens":999999999,"cost_usd_cap":99999}'
                        where id = %s""", (ticket_id,))
         cur.execute("insert into events (ticket_id, kind, actor) values (%s,'human.signoff','human:ui')",
                     (ticket_id,))
-        cur.execute("select transition_ticket(%s,'human_resolved','human:ui')", (ticket_id,))
+        cur.execute("select transition_ticket(%s,'human_resolved','human:ui',%s::jsonb)",
+                    (ticket_id, json.dumps({"execution": {"resume_sandbox": resume}})))
     conn.commit()
 
 
@@ -599,7 +605,9 @@ def update_ticket(conn, data: dict) -> dict:
                         (tid, json.dumps(changed)))
         requeued = False
         if data.get("requeue") and t["state"] == "escalated":
-            cur.execute("select transition_ticket(%s,'human_resolved','human:ui')", (tid,))
+            resume = sandbox.resumable(t)
+            cur.execute("select transition_ticket(%s,'human_resolved','human:ui',%s::jsonb)",
+                        (tid, json.dumps({"execution": {"resume_sandbox": resume}})))
             requeued = True
     conn.commit()
     return {"id": tid, "changed": sorted(changed), "requeued": requeued}

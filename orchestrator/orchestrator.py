@@ -261,10 +261,11 @@ def advance(cur, t: dict) -> int:
             transition(cur, tid, "sandbox_failed", "system:orchestrator",
                        {"note": f"sandbox prepare failed: {e}"})
             return 1
-        # fresh worktree, fresh context: feedback from a previous incarnation
-        # describes problems that no longer exist and derails the builder
+        # A fresh or explicitly resumed worktree starts a new human-approved run;
+        # stale review feedback no longer describes the requested attempt.
         transition(cur, tid, "worker_spawned", "system:orchestrator",
-                   {"execution": {"attempt": attempt, "feedback": []}})
+                   {"execution": {"attempt": attempt, "feedback": [],
+                                  "resume_sandbox": False}})
 
     elif state == "in_progress":
         phase, result = _pump(t, "build", BACKEND.build)
@@ -294,7 +295,8 @@ def advance(cur, t: dict) -> int:
                                {"note": f"Codex failed after {attempt} attempts: {result}"})
                 return 1
             transition(cur, tid, "needs_human", f"agent:{execution.get('assignee', 'builder')}",
-                       {"note": f"builder crashed: {result}"})
+                       {"execution": {"resume_sandbox": True},
+                        "note": f"builder crashed: {result}"})
             return 1
         print(f"  [{tid}] builder: {result['note']}")
         cur.execute("select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int)",

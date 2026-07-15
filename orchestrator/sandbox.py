@@ -15,6 +15,8 @@ import subprocess
 import threading
 from pathlib import Path
 
+from .commands import resolve_argv
+
 ROOT = Path(__file__).resolve().parent.parent
 # The repo agents build in. Defaults to the calc toyrepo; point it at any git
 # repo with AGENT_TRACKER_REPO (e.g. the landing-page webproject).
@@ -60,6 +62,16 @@ def branch_name(ticket_id: str) -> str:
     return f"tickets/{ticket_id.lower()}"
 
 
+def resumable(ticket: dict) -> bool:
+    """Whether a human-escalated ticket's frozen worktree is still valid."""
+    repo = repo_for(ticket)
+    wt = worktree_path(ticket["id"])
+    if not is_git_repo(repo) or not wt.is_dir() or not (wt / ".git").exists():
+        return False
+    branch = _git(["branch", "--show-current"], wt)
+    return branch.returncode == 0 and branch.stdout.strip() == branch_name(ticket["id"])
+
+
 def create(ticket_id: str, repo: Path = TOYREPO) -> Path:
     """Fresh worktree + branch cut from the repo's main. Removes any leftover first —
     including debris from a crashed/interrupted run: a worktree dir git no longer
@@ -94,6 +106,8 @@ def stage_and_commit(ticket_id: str, attempt: int) -> bool:
 def _run_item(item: dict, cwd: Path) -> subprocess.CompletedProcess:
     """Run generated argv without a shell; only operator config may use a shell."""
     command = item.get("argv") or item.get("run")
+    if item.get("argv"):
+        command = resolve_argv(command, cwd)
     return subprocess.run(command, shell=not bool(item.get("argv")), cwd=cwd,
                           capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=int(item.get("timeout") or 300))
@@ -248,7 +262,10 @@ def prepare(ticket: dict) -> Path:
     """Set up the build: a fresh worktree (git) or the folder itself + a snapshot (plain)."""
     repo = repo_for(ticket)
     if is_git_repo(repo):
-        folder = create(ticket["id"], repo)
+        if (ticket.get("execution") or {}).get("resume_sandbox") and resumable(ticket):
+            folder = worktree_path(ticket["id"])
+        else:
+            folder = create(ticket["id"], repo)
     else:
         repo.mkdir(parents=True, exist_ok=True)      # plain: work directly in the folder
         sp = _snapshot_file(ticket["id"])
