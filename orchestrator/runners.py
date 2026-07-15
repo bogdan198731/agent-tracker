@@ -107,7 +107,9 @@ def run_reviewer(ticket: dict, worktree: str, diff: str) -> dict:
         return codex_live.run_reviewer(ticket, worktree, diff, model=model)
     res = _openai_agent(agents_live.reviewer_prompt(ticket, diff), worktree, model,
                         read_only=True, max_turns=12, agent_id="reviewer",
-                        log=_live_log(ticket, "reviewer"), acceptance=ticket.get("acceptance"))
+                        log=_live_log(ticket, "reviewer"),
+                        acceptance=[item for item in ticket.get("acceptance", [])
+                                    if item.get("kind") != "setup"])
     return {**res, "verdict": agents_live.parse_verdict(res["text"]), "notes": res["text"]}
 
 
@@ -162,8 +164,9 @@ def _exec_tool(name: str, args: dict, worktree: Path,
         return f"wrote {args['path']} ({len(args.get('content',''))} bytes)"
     if name == "run_tests":
         checks = [item for item in (acceptance or [])
-                  if item.get("kind") in ("command", "test")
-                  and (item.get("stage") or "verify") == "verify"]
+                  if item.get("kind") in ("setup", "command", "test")
+                  and (not item.get("when_present")
+                       or (worktree / item["when_present"]).exists())]
         if not checks:
             checks = [{"argv": ["python", "-m", "unittest", "discover", "-q"],
                        "run": "python -m unittest discover -q", "timeout": 120}]

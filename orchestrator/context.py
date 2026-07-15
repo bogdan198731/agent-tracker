@@ -50,7 +50,9 @@ def gather(cur, repo: str) -> dict:
     warnings = []
     facts = None
     try:
-        profile = projects.detect(repo)
+        stack_hint = next(((r["spec"] or {}).get("stack") for r in rows
+                           if (r["spec"] or {}).get("stack")), None)
+        profile = projects.detect(repo, stack_hint)
         facts = {"stack": profile.stack,
                  "checks": [item["run"] for item in profile.checks],
                  "shared_files": list(profile.shared_files)}

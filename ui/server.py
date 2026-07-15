@@ -113,6 +113,15 @@ def snapshot(conn) -> dict:
 DIFFICULTIES = {"easy", "medium", "hard"}
 
 
+def _stack_choice(value) -> str | None:
+    stack = str(value or "").strip().lower()
+    if not stack:
+        return None
+    if stack not in projects.KNOWN_STACKS:
+        raise ValueError(f"unsupported project type: {stack}")
+    return stack
+
+
 def _read_transcripts(ticket_id: str) -> list[dict]:
     """The builder/reviewer/diff transcripts a live run wrote for this ticket."""
     d = sandbox.RUNS / ticket_id.lower()
@@ -212,6 +221,7 @@ def create_ticket(conn, data: dict) -> dict:
     difficulty = data.get("difficulty") if data.get("difficulty") in DIFFICULTIES else "medium"
     irreversible = bool(data.get("irreversible"))
     repo = (data.get("repo") or "").strip()
+    stack_choice = _stack_choice(data.get("stack"))
 
     spec = {"goal": goal, "difficulty": difficulty}
     if files:
@@ -224,8 +234,11 @@ def create_ticket(conn, data: dict) -> dict:
             git_init(p)
         # A git repo builds in an isolated worktree; any other folder is edited in
         # place (plain mode) and created if it doesn't exist yet.
-        profile = projects.detect(p)
+        profile = projects.detect(p, stack_choice)
         projects.validate_files(files, profile.stack)
+        if profile.is_new:
+            files = list(dict.fromkeys([*files, *profile.shared_files]))
+            spec["files"] = files
         spec.update({"repo": str(profile.root), "stack": profile.stack,
                      "project_checks": [item["run"] for item in profile.checks]})
         shared = [f for f in files if f in set(profile.shared_files)]
@@ -378,12 +391,14 @@ def plan_epic(conn, data: dict) -> dict:
                for a in (data.get("answers") or [])
                if (a.get("q") or "").strip() and (a.get("a") or "").strip()]
     repo = (data.get("repo") or "").strip() or None
+    stack_choice = _stack_choice(data.get("stack"))
     if repo:
         p = Path(repo)
         if p.exists() and not p.is_dir():
             raise ValueError(f"'{repo}' is a file, not a folder")
         if data.get("git_init"):
             git_init(p)
+        repo = str(p.expanduser().resolve())
     max_tickets = max(1, min(20, int(data.get("max_tickets") or 6)))
 
     with conn.cursor(row_factory=dict_row) as cur:
@@ -391,7 +406,8 @@ def plan_epic(conn, data: dict) -> dict:
                         from tickets where id ~ '^EPIC-\d+$'""")
         epic_id = f"EPIC-{cur.fetchone()['n']}"
 
-    tickets = planner.plan(epic_id, goal, runners.run_planner, repo, max_tickets, answers)
+    tickets = planner.plan(epic_id, goal, runners.run_planner, repo, max_tickets, answers,
+                           stack_choice)
     if not tickets:
         raise ValueError("the planner produced no tickets")
 
@@ -399,6 +415,8 @@ def plan_epic(conn, data: dict) -> dict:
         espec = {"goal": goal}
         if repo:
             espec["repo"] = repo
+            if stack_choice:
+                espec["stack"] = stack_choice
         if answers:            # the interview's decisions travel with the epic
             espec["decisions"] = answers
         cur.execute(

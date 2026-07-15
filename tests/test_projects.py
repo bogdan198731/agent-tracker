@@ -58,6 +58,15 @@ class ProjectDetection(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, projects.CONFIG_NAME):
                 projects.detect(td)
 
+    def test_empty_repo_uses_selected_new_project_stack(self):
+        with tempfile.TemporaryDirectory() as td:
+            profile = projects.detect(td, "astro")
+            self.assertTrue(profile.is_new)
+            self.assertEqual(profile.stack, "astro")
+            self.assertEqual(profile.checks[0]["run"], "npm run build")
+            self.assertEqual(profile.setup[0]["when_present"], "package.json")
+            self.assertIn("package.json", projects.bootstrap_files(profile))
+
     def test_answer_hint_understands_common_typo(self):
         self.assertEqual(projects.hint_from_answers([{"a": "Use Anguar"}]), "angular")
 

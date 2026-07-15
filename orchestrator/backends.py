@@ -57,6 +57,10 @@ class LiveBackend:
         wt = sandbox.workdir(ticket)
         res = runners.run_builder(ticket, str(wt))  # claude CLI or OpenAI-compatible
         sandbox.save_transcript(ticket["id"], attempt, "builder", res["text"])
+        setup_green, setup_failures = sandbox.run_setup(ticket, wt)
+        if not setup_green:
+            raise RuntimeError("project setup failed after scaffolding:\n" +
+                               "\n\n".join(setup_failures))
         diff_nonempty = sandbox.commit(ticket, attempt)
         return {"tokens": res["tokens"], "usd": res["usd"],
                 "diff_nonempty": diff_nonempty,

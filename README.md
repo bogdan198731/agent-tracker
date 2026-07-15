@@ -48,7 +48,9 @@ The folder must be an existing, detectable project (Python, Node, Astro, Angular
 Gradle, Rust, or Go), or contain an explicit `.agent-tracker.json` based on
 `.agent-tracker.example.json`. Its real package scripts/toolchain become the setup and
 acceptance gates; a planning answer that says Angular cannot silently target an Astro
-repo. A **git repo** builds in an
+repo. For a new or empty folder, choose **new Astro/Angular/Node/etc.** in the project-type
+selector; the planner creates an initial scaffold ticket and makes feature tickets wait
+for it. A **git repo** builds in an
 isolated worktree on a `tickets/<id>` branch and merges back (full isolation + history); a
 **plain project folder** is edited **in place** — no `.git`
 created, no branch, no merge — with the reviewer's diff computed from a before/after

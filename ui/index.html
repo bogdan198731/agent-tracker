@@ -260,6 +260,17 @@
           <input id="ep-repo" placeholder="Target folder (optional)">
           <button class="browse" onclick="pickFolder('ep-repo', this)" title="Browse for a folder">browse</button>
         </div>
+        <select id="ep-stack" onchange="resetEpQs()" title="Auto-detect existing projects; select a type when the folder is new or empty">
+          <option value="">auto-detect existing project</option>
+          <option value="astro">new Astro project</option>
+          <option value="angular">new Angular project</option>
+          <option value="node">new Node project</option>
+          <option value="python">new Python project</option>
+          <option value="rust">new Rust project</option>
+          <option value="go">new Go project</option>
+          <option value="maven">new Maven project</option>
+          <option value="gradle">new Gradle project</option>
+        </select>
         <div id="ep-qs"></div>
         <div class="row3">
           <label class="fld">max tickets<input id="ep-max" type="number" min="1" max="20" value="6"></label>
@@ -279,6 +290,15 @@
           <input id="nt-repo" placeholder="Target folder for a live run — git repo or any folder (optional)">
           <button class="browse" onclick="pickFolder('nt-repo', this)" title="Browse for a folder">browse</button>
         </div>
+        <select id="nt-stack" title="Auto-detect existing projects; select a type when the folder is new or empty">
+          <option value="">auto-detect existing project</option>
+          <option value="astro">new Astro project</option>
+          <option value="angular">new Angular project</option>
+          <option value="node">new Node project</option>
+          <option value="python">new Python project</option>
+          <option value="rust">new Rust project</option>
+          <option value="go">new Go project</option>
+        </select>
         <label class="chk"><input type="checkbox" id="nt-gitinit"> git init the folder (isolated build + history)</label>
         <div class="row">
           <select id="nt-diff">
@@ -694,6 +714,7 @@ window.createTask = async () => {
   const body = { title: g("nt-title").value.trim(), goal: g("nt-goal").value.trim(),
                  files: g("nt-files").value.trim(), difficulty: g("nt-diff").value,
                  repo: g("nt-repo").value.trim(), git_init: g("nt-gitinit").checked,
+                 stack: g("nt-stack").value,
                  irreversible: g("nt-irr").checked };
   const msg = g("nt-msg");
   const r = await fetch("/api/ticket", {method:"POST", headers:{"Content-Type":"application/json"},
@@ -702,7 +723,8 @@ window.createTask = async () => {
   if(j.ok){ msg.className="msg ok";
             msg.textContent = "created "+j.id+" (in draft)" + (j.git ? " · git-isolated" : "");
             g("nt-title").value=""; g("nt-goal").value=""; g("nt-files").value="";
-            g("nt-repo").value=""; g("nt-gitinit").checked=false; g("nt-irr").checked=false;
+            g("nt-repo").value=""; g("nt-stack").value="";
+            g("nt-gitinit").checked=false; g("nt-irr").checked=false;
             tickPoll(); }
   else { msg.className="msg err"; msg.textContent = j.error || "could not create task"; }
 };
@@ -761,13 +783,15 @@ window.planEpic = async () => {
   const answers = (epQs||[]).map((q,i)=>({q: q.q, a: g("ep-q-"+i).value.trim()}));
   msg.className="msg"; msg.textContent="planning… a planner agent is decomposing this into tickets";
   const body = { goal, repo: g("ep-repo").value.trim(),
-                 git_init: g("ep-git").checked, max_tickets: +g("ep-max").value||6, answers };
+                 stack: g("ep-stack").value, git_init: g("ep-git").checked,
+                 max_tickets: +g("ep-max").value||6, answers };
   const r = await fetch("/api/epic", {method:"POST", headers:{"Content-Type":"application/json"},
                                       body: JSON.stringify(body)});
   const j = await r.json().catch(()=>({error:"server error"}));
   if(j.ok){ msg.className="msg ok";
             msg.textContent = "planned "+j.epic+" → "+j.tickets.length+" tickets: "+j.tickets.join(", ");
-            g("ep-goal").value=""; g("ep-repo").value=""; g("ep-git").checked=false;
+            g("ep-goal").value=""; g("ep-repo").value=""; g("ep-stack").value="";
+            g("ep-git").checked=false;
             resetEpQs(); tickPoll(); }
   else { msg.className="msg err"; msg.textContent = j.error || "planning failed"; }
 };

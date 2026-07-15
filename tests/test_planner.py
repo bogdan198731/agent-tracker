@@ -158,6 +158,28 @@ class PlanEndToEnd(unittest.TestCase):
     def test_sim_propose_is_valid_json(self):
         self.assertIsInstance(json.loads(planner.sim_propose("")), list)
 
+    def test_new_project_gets_scaffold_dependency_wave(self):
+        with tempfile.TemporaryDirectory() as td:
+            proposed = [
+                {"title": "scaffold", "goal": "create Astro scaffold",
+                 "files": ["package.json", "astro.config.mjs"], "blocked_by": []},
+                {"title": "hero", "goal": "create hero",
+                 "files": ["src/components/Hero.astro"], "blocked_by": []},
+            ]
+            profile = planner.projects.detect(td, "astro")
+            tickets = planner.build_tickets("NEW-1", proposed, td, profile)
+            self.assertEqual(tickets[1]["blocked_by"], ["NEW-1-1"])
+            self.assertEqual(tickets[0]["acceptance"][0]["when_present"], "package.json")
+
+    def test_new_project_without_scaffold_ticket_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            profile = planner.projects.detect(td, "astro")
+            with self.assertRaisesRegex(ValueError, "scaffold ticket"):
+                planner.build_tickets("NEW-2", [
+                    {"title": "hero", "goal": "create hero",
+                     "files": ["src/components/Hero.astro"], "blocked_by": []},
+                ], td, profile)
+
 
 if __name__ == "__main__":
     unittest.main()

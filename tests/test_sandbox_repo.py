@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from orchestrator import sandbox
 
@@ -193,6 +194,22 @@ class PlainFolder(unittest.TestCase):
             self.assertTrue(sandbox.integrate(ticket)["green"])  # no-op merge, re-check green
             sandbox.teardown(ticket)
             self.assertTrue((folder / "app.py").exists())    # folder untouched by teardown
+
+    def test_deferred_setup_waits_until_scaffold_exists_and_is_cached(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            ticket = {"id": "NEW-SETUP", "spec": {"repo": str(folder)},
+                      "acceptance": [{"kind": "setup", "stage": "setup",
+                                      "run": "npm install", "argv": ["npm", "install"],
+                                      "when_present": "package.json"}]}
+            with mock.patch("orchestrator.sandbox._run_item") as run:
+                self.assertTrue(sandbox.run_setup(ticket, folder)[0])
+                run.assert_not_called()
+                (folder / "package.json").write_text("{}", encoding="utf-8")
+                run.return_value = subprocess.CompletedProcess([], 0, "", "")
+                self.assertTrue(sandbox.run_setup(ticket, folder)[0])
+                self.assertTrue(sandbox.run_setup(ticket, folder)[0])
+                self.assertEqual(run.call_count, 1)
 
 
 if __name__ == "__main__":

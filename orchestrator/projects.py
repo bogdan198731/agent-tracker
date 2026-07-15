@@ -20,6 +20,12 @@ CONFIG_NAME = ".agent-tracker.json"
 KNOWN_STACKS = {"angular", "astro", "node", "python", "maven", "gradle", "rust", "go"}
 _IGNORED = {".git", ".idea", ".astro", ".venv", "venv", "__pycache__",
             "node_modules", "dist", "build", "target"}
+_BOOTSTRAP_FILES = {
+    "astro": ("package.json",), "angular": ("package.json", "angular.json"),
+    "node": ("package.json",), "python": ("pyproject.toml", "requirements.txt"),
+    "maven": ("pom.xml",), "gradle": ("build.gradle", "build.gradle.kts"),
+    "rust": ("Cargo.toml",), "go": ("go.mod",),
+}
 
 
 def _display(argv: Iterable[str]) -> str:
@@ -77,6 +83,14 @@ class ProjectProfile:
         return (f"Stack: {self.stack}\nSetup: {setup}\nRequired checks: {checks}\n"
                 f"Shared integration files: {shared}")
 
+    @property
+    def is_new(self) -> bool:
+        return "new project" in self.markers
+
+
+def bootstrap_files(profile: ProjectProfile) -> tuple[str, ...]:
+    return _BOOTSTRAP_FILES.get(profile.stack, ()) if profile.is_new else ()
+
 
 def hint_from_answers(answers: list[dict] | None) -> str | None:
     text = " ".join(str(a.get("a") or "") for a in (answers or [])).lower()
@@ -110,6 +124,42 @@ def _node_setup(root: Path) -> tuple[dict, ...]:
                          stage="setup", timeout=900),)
     return (_command(["npm", "install", "--no-audit", "--progress=false"],
                      stage="setup", timeout=900),)
+
+
+def _new_profile(root: Path, stack: str) -> ProjectProfile:
+    """A deterministic gate for a repository that has not been scaffolded yet."""
+    if stack in ("astro", "angular", "node"):
+        setup = dict(_command(["npm", "install", "--no-audit", "--progress=false"],
+                              stage="setup", timeout=900))
+        setup["when_present"] = "package.json"
+        shared = {
+            "astro": ("src/pages/index.astro", "package.json", "astro.config.mjs"),
+            "angular": ("src/app/app.component.ts", "src/app/app.routes.ts",
+                        "angular.json", "package.json"),
+            "node": ("src/index.ts", "src/index.js", "package.json"),
+        }[stack]
+        check = "test" if stack == "node" else "build"
+        return ProjectProfile(stack, root, (setup,),
+                              (_command(["npm", "run", check], timeout=600),),
+                              shared, ("new project",))
+    if stack == "python":
+        return ProjectProfile(stack, root, (),
+                              (_command([os.environ.get("PYTHON", "python"), "-m",
+                                         "unittest", "discover", "-q"], timeout=600),),
+                              ("pyproject.toml", "src"), ("new project",))
+    if stack == "maven":
+        return ProjectProfile(stack, root, (), (_command(["mvn", "test"], timeout=900),),
+                              ("pom.xml",), ("new project",))
+    if stack == "gradle":
+        return ProjectProfile(stack, root, (), (_command(["gradle", "test"], timeout=900),),
+                              ("build.gradle", "settings.gradle"), ("new project",))
+    if stack == "rust":
+        return ProjectProfile(stack, root, (), (_command(["cargo", "test"], timeout=900),),
+                              ("Cargo.toml", "src/main.rs"), ("new project",))
+    if stack == "go":
+        return ProjectProfile(stack, root, (), (_command(["go", "test", "./..."], timeout=900),),
+                              ("go.mod", "main.go"), ("new project",))
+    raise ValueError(f"unsupported new-project stack: {stack}")
 
 
 def _script_is_real(name: str, script: str) -> bool:
@@ -211,10 +261,14 @@ def detect(root: str | Path | None, stack_hint: str | None = None,
         profile = ProjectProfile("go", folder, (), (_command(["go", "test", "./..."], timeout=900),),
                                  ("go.mod",), ("go.mod",))
     else:
-        if require_checks:
+        if stack_hint in KNOWN_STACKS:
+            profile = _new_profile(folder, stack_hint)
+        elif require_checks:
             raise ValueError(f"cannot detect a supported project in {folder}; add {CONFIG_NAME} "
-                             "with explicit setup/check commands")
-        profile = ProjectProfile(stack_hint or "unknown", folder)
+                             "with explicit setup/check commands, or select the project "
+                             "type when creating a new project")
+        else:
+            profile = ProjectProfile(stack_hint or "unknown", folder)
 
     if stack_hint and stack_hint in KNOWN_STACKS and profile.stack != stack_hint:
         raise ValueError(f"project decision says '{stack_hint}', but {folder} is detected as "

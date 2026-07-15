@@ -65,6 +65,12 @@ def decomposition_prompt(goal: str, repo: str | None = None, max_tickets: int = 
                          profile: projects.ProjectProfile | None = None) -> str:
     decided = "\n".join(f"- {a['q']}\n  answer: {a['a']}"
                         for a in (answers or []) if (a.get("a") or "").strip())
+    bootstrap = projects.bootstrap_files(profile) if profile else ()
+    new_project_rule = (
+        "\nThis repository is empty. The FIRST ticket must scaffold the project and own "
+        f"at least one bootstrap file ({', '.join(bootstrap)}), with blocked_by: []. "
+        "Every other ticket must be blocked by that scaffold ticket; after it merges, "
+        "independent feature tickets may run in parallel.\n" if bootstrap else "")
     return (
         "You are the planner in an agent-run issue tracker. Decompose the epic below "
         "into a small set of independent, buildable tickets that AI agents will "
@@ -74,6 +80,7 @@ def decomposition_prompt(goal: str, repo: str | None = None, max_tickets: int = 
         + (f"\n## Verified project facts (binding)\n{projects.describe(profile)}\n"
            if profile else "")
         + (f"\n## Decisions (binding — the human answered these)\n{decided}\n" if decided else "")
+        + new_project_rule
         + f"\nReturn ONLY a JSON array (no prose, no markdown) of at most {max_tickets} "
         'tickets. Each element is an object: {"title": short label, "goal": one '
         'outcome-oriented sentence a test could check, "files": [file paths this '
@@ -102,10 +109,23 @@ def build_tickets(epic_id: str, proposed: list[dict], repo: str | None = None,
                   profile: projects.ProjectProfile | None = None) -> list[dict]:
     """Turn proposed tickets into insertable rows: stable ids, resolved dependency
     links (title -> id), footprints, a real-or-trivial acceptance gate."""
-    ids = {_norm(p.get("title")): f"{epic_id}-{i}" for i, p in enumerate(proposed, 1)}
     if repo and profile is None:
         profile = projects.detect(repo)
     profile = profile or projects.ProjectProfile("unspecified", None)
+    bootstrap = set(projects.bootstrap_files(profile))
+    if bootstrap:
+        candidates = [p for p in proposed
+                      if bootstrap & set(p.get("files") or []) and not (p.get("blocked_by") or [])]
+        if not candidates:
+            raise ValueError("a new project plan needs an unblocked scaffold ticket owning "
+                             f"one of: {', '.join(sorted(bootstrap))}")
+        scaffold_title = candidates[0].get("title")
+        proposed = [dict(p) for p in proposed]
+        for p in proposed:
+            if _norm(p.get("title")) != _norm(scaffold_title):
+                p["blocked_by"] = list(dict.fromkeys(
+                    [scaffold_title, *(p.get("blocked_by") or [])]))
+    ids = {_norm(p.get("title")): f"{epic_id}-{i}" for i, p in enumerate(proposed, 1)}
     out = []
     for i, p in enumerate(proposed, 1):
         if not (p.get("goal") or "").strip():
@@ -136,10 +156,12 @@ def build_tickets(epic_id: str, proposed: list[dict], repo: str | None = None,
 
 
 def plan(epic_id: str, goal: str, propose_fn, repo: str | None = None,
-         max_tickets: int = 6, answers: list[dict] | None = None) -> list[dict]:
+         max_tickets: int = 6, answers: list[dict] | None = None,
+         stack_hint: str | None = None) -> list[dict]:
     """Ask the model to decompose the epic (honoring any interview answers), then
     validate + link the tickets."""
-    profile = projects.detect(repo, projects.hint_from_answers(answers)) if repo else None
+    hint = stack_hint or projects.hint_from_answers(answers)
+    profile = projects.detect(repo, hint) if repo else None
     text = propose_fn(decomposition_prompt(goal, repo, max_tickets, answers, profile))
     return build_tickets(epic_id, parse_plan(text), repo, profile)
 
