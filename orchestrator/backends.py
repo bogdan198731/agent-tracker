@@ -28,7 +28,7 @@ class SimBackend:
         r = workers.build(ticket)
         return {"tokens": r["tokens"], "usd": r["usd"],
                 "diff_nonempty": r["outcome"] != "budget_blowup",
-                "note": r["outcome"]}
+                "note": r["outcome"], "seconds": 0, "changed_files": []}
 
     def run_checks(self, ticket: dict) -> tuple[bool, list[str]]:
         return rails.run_checks(ticket), []
@@ -36,8 +36,8 @@ class SimBackend:
     def review(self, ticket: dict) -> dict:
         return {"verdict": workers.review(ticket), "notes": "", "usd": 0.0, "tokens": 0}
 
-    def merge(self, ticket: dict) -> bool:
-        return True
+    def merge(self, ticket: dict) -> dict:
+        return {"green": True, "failures": [], "rolled_back": False}
 
     def cleanup(self, ticket: dict) -> None:
         pass
@@ -61,7 +61,10 @@ class LiveBackend:
         return {"tokens": res["tokens"], "usd": res["usd"],
                 "diff_nonempty": diff_nonempty,
                 "note": f"{res['turns']} turns, ${res['usd']:.2f}",
-                "text": res["text"]}
+                "text": res["text"], "changed_files": sandbox.changed_files(ticket),
+                **{k: res[k] for k in
+                   ("seconds", "queue_seconds", "token_usage", "model", "cli_version")
+                   if k in res}}
 
     def run_checks(self, ticket: dict) -> tuple[bool, list[str]]:
         return sandbox.run_acceptance(ticket)
@@ -74,9 +77,10 @@ class LiveBackend:
         rev = runners.run_reviewer(ticket, str(wt), d)
         sandbox.save_transcript(ticket["id"], attempt, "reviewer", rev["notes"])
         return {"verdict": rev["verdict"], "notes": rev["notes"],
-                "usd": rev["usd"], "tokens": rev["tokens"]}
+                "usd": rev["usd"], "tokens": rev["tokens"],
+                **{k: rev[k] for k in ("seconds", "queue_seconds", "token_usage") if k in rev}}
 
-    def merge(self, ticket: dict) -> bool:
+    def merge(self, ticket: dict) -> dict:
         return sandbox.integrate(ticket)
 
     def cleanup(self, ticket: dict) -> None:

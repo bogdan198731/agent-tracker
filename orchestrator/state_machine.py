@@ -48,6 +48,8 @@ class Trigger(str, Enum):
     SPEC_LINT_PASSED = "spec_lint_passed"
     DISPATCHED = "dispatched"
     WORKER_SPAWNED = "worker_spawned"
+    WORKER_FAILED_RETRY = "worker_failed_retry"
+    WORKER_FAILED_EXHAUSTED = "worker_failed_exhausted"
     VERIFICATION_REQUESTED = "verification_requested"
     CHECKS_PASSED = "checks_passed"
     CHECKS_FAILED_RETRY = "checks_failed_retry"
@@ -57,6 +59,8 @@ class Trigger(str, Enum):
     REVIEW_FLAGGED = "review_flagged"
     MERGE_STARTED = "merge_started"
     MERGE_COMPLETED = "merge_completed"
+    POST_MERGE_CHECKS_FAILED = "post_merge_checks_failed"
+    POST_MERGE_CHECKS_EXHAUSTED = "post_merge_checks_exhausted"
     REBASE_CONFLICT = "rebase_conflict"
     NEEDS_HUMAN = "needs_human"
     SANDBOX_FAILED = "sandbox_failed"
@@ -129,7 +133,9 @@ TRANSITIONS: tuple[Transition, ...] = (
     ),
     Transition(
         State.IN_PROGRESS, State.VERIFYING, Trigger.VERIFICATION_REQUESTED, Actor.AGENT,
-        requires=("diff_nonempty", "budget_available"),
+        # An empty diff is legitimate when the requested outcome already exists.
+        # CI and the independent reviewer still have to prove that claim.
+        requires=("budget_available",),
         side_effects=("launch CI against branch",),
     ),
     Transition(
@@ -170,6 +176,26 @@ TRANSITIONS: tuple[Transition, ...] = (
         State.MERGING, State.DONE, Trigger.MERGE_COMPLETED, Actor.CI,
         requires=("post_merge_checks_green",),
         side_effects=("spawn postmortem agent", "unblock dependent tickets"),
+    ),
+    Transition(
+        State.IN_PROGRESS, State.IN_PROGRESS, Trigger.WORKER_FAILED_RETRY, Actor.SYSTEM,
+        requires=("attempts_left",),
+        side_effects=("increment attempt", "append transient worker error"),
+    ),
+    Transition(
+        State.IN_PROGRESS, State.BLOCKED, Trigger.WORKER_FAILED_EXHAUSTED, Actor.SYSTEM,
+        forbids=("attempts_left",),
+        side_effects=("emit worker attempts exhausted",),
+    ),
+    Transition(
+        State.MERGING, State.IN_PROGRESS, Trigger.POST_MERGE_CHECKS_FAILED, Actor.CI,
+        requires=("attempts_left",),
+        side_effects=("roll back merge", "increment attempt", "append post-merge failures"),
+    ),
+    Transition(
+        State.MERGING, State.BLOCKED, Trigger.POST_MERGE_CHECKS_EXHAUSTED, Actor.CI,
+        forbids=("attempts_left",),
+        side_effects=("roll back merge", "emit ticket.attempts_exhausted"),
     ),
     Transition(
         State.MERGING, State.IN_PROGRESS, Trigger.REBASE_CONFLICT, Actor.CI,

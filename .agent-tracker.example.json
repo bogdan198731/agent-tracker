@@ -1,0 +1,13 @@
+{
+  "stack": "custom",
+  "setup": [
+    ["your-package-manager", "install"]
+  ],
+  "checks": [
+    ["your-test-runner", "test"],
+    ["your-build-tool", "build"]
+  ],
+  "shared_files": [
+    "path/to/application-entrypoint"
+  ]
+}

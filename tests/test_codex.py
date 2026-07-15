@@ -15,7 +15,7 @@ from unittest import mock
 
 from orchestrator import codex_live, runners
 
-STUB = '''import json, sys
+STUB = '''import json, os, sys, time
 args = sys.argv[1:]
 prompt = sys.stdin.read()
 out = args[args.index("-o") + 1]
@@ -23,6 +23,11 @@ with open(out, "w", encoding="utf-8") as f:
     f.write("Implemented the fix; the suite passes.\\nVERDICT: approve")
 with open(out + ".argv", "w", encoding="utf-8") as f:
     json.dump({"args": args, "prompt_head": prompt[:60]}, f)
+if os.environ.get("CODEX_STUB_FAIL"):
+    print("fatal stub failure", file=sys.stderr)
+    sys.exit(7)
+if os.environ.get("CODEX_STUB_SLEEP"):
+    time.sleep(float(os.environ["CODEX_STUB_SLEEP"]))
 print(json.dumps({"type": "turn.completed", "usage": {"total_tokens": 321}}))
 '''
 
@@ -39,6 +44,11 @@ class Provider(unittest.TestCase):
     def test_model_suffix_split(self):
         self.assertIsNone(codex_live.split_model("codex"))
         self.assertEqual(codex_live.split_model("codex/gpt-5.3-codex"), "gpt-5.3-codex")
+
+    def test_only_transient_failures_retry(self):
+        self.assertTrue(codex_live.retryable(codex_live.CodexTimeout("slow")))
+        self.assertTrue(codex_live.retryable(codex_live.CodexError("429 rate limit")))
+        self.assertFalse(codex_live.retryable(codex_live.CodexError("not logged in")))
 
 
 class ExecWrapper(unittest.TestCase):
@@ -86,6 +96,31 @@ class ExecWrapper(unittest.TestCase):
         self.assertEqual(rev["verdict"], "approve")
         args = self._argv_dump()["args"]
         self.assertEqual(args[args.index("-s") + 1], "read-only")
+
+    def test_nonzero_exit_is_error_even_when_final_message_exists(self):
+        with mock.patch.dict(os.environ, {"CODEX_STUB_FAIL": "1"}):
+            with self.assertRaisesRegex(codex_live.CodexError, "exit 7"):
+                codex_live.run_codex("work", self.dir.name)
+
+    def test_timeout_terminates_the_process_tree(self):
+        with mock.patch.dict(os.environ, {"CODEX_STUB_SLEEP": "2"}):
+            with self.assertRaises(codex_live.CodexTimeout):
+                codex_live.run_codex("work", self.dir.name, timeout=1)
+
+    def test_streams_events_to_live_log(self):
+        log = Path(self.dir.name) / "live.md"
+        codex_live.run_codex("work", self.dir.name, log=log)
+        text = log.read_text(encoding="utf-8")
+        self.assertIn("turn.completed", text)
+        self.assertIn("321 tokens", text)
+
+    def test_token_usage_adds_input_and_output(self):
+        usage = codex_live._usage_from_events(json.dumps({
+            "usage": {"input_tokens": 200, "output_tokens": 121,
+                      "cached_input_tokens": 100},
+        }))
+        self.assertEqual(usage["total_tokens"], 321)
+        self.assertEqual(usage["cached_input_tokens"], 100)
 
 
 class Dispatch(unittest.TestCase):

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-tracker"
+version = "0.2.0"
+description = "A deterministic issue-tracker harness for autonomous coding agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["psycopg[binary]>=3.1,<4"]
+
+[project.scripts]
+agent-tracker-ui = "ui.server:main"
+agent-tracker-run = "orchestrator.orchestrator:main"
+agent-tracker-migrate = "orchestrator.migrate:main"
+
+[tool.setuptools.packages.find]
+include = ["orchestrator*", "ui*"]

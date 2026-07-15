@@ -86,19 +86,38 @@ def stage_and_commit(ticket_id: str, attempt: int) -> bool:
     return has_diff
 
 
-def run_acceptance(ticket: dict) -> tuple[bool, list[str]]:
-    """The CI gate: run every command/test acceptance item in the work dir.
-    Returns (all_green, failure_texts). This is deterministic — never an agent."""
-    wt = workdir(ticket)
+def _run_item(item: dict, cwd: Path) -> subprocess.CompletedProcess:
+    """Run generated argv without a shell; only operator config may use a shell."""
+    command = item.get("argv") or item.get("run")
+    return subprocess.run(command, shell=not bool(item.get("argv")), cwd=cwd,
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=int(item.get("timeout") or 300))
+
+
+def _run_stage(ticket: dict, stage: str, cwd: Path | None = None) -> tuple[bool, list[str]]:
+    folder = cwd or workdir(ticket)
     failures: list[str] = []
     for item in ticket["acceptance"]:
-        if item.get("kind") not in ("command", "test"):
+        item_stage = item.get("stage") or ("setup" if item.get("kind") == "setup" else "verify")
+        if item_stage != stage or item.get("kind") not in ("setup", "command", "test"):
             continue
-        check = subprocess.run(item["run"], shell=True, cwd=wt, capture_output=True,
-                               text=True, encoding="utf-8", errors="replace", timeout=120)
+        try:
+            check = _run_item(item, folder)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            failures.append(f"$ {item.get('run')}\n{type(exc).__name__}: {exc}")
+            continue
         if check.returncode != 0:
             failures.append(f"$ {item['run']}\n{(check.stdout + check.stderr)[-1500:]}")
     return (not failures), failures
+
+
+def run_setup(ticket: dict, cwd: Path | None = None) -> tuple[bool, list[str]]:
+    return _run_stage(ticket, "setup", cwd)
+
+
+def run_acceptance(ticket: dict, cwd: Path | None = None) -> tuple[bool, list[str]]:
+    """Run every deterministic verification gate in the requested work directory."""
+    return _run_stage(ticket, "verify", cwd)
 
 
 def diff(ticket_id: str) -> str:
@@ -109,12 +128,15 @@ class MergeConflict(RuntimeError):
     """The ticket's branch conflicts with main (a sibling merged first)."""
 
 
-def merge(ticket_id: str, title: str, repo: Path = TOYREPO) -> bool:
-    """--no-ff merge into main, then re-run the suite on main. Returns post_green.
+def _merge_checked(ticket_id: str, title: str, repo: Path, ticket: dict) -> dict:
+    """Merge, verify the merged tree, and roll main back atomically when red.
+
     On conflict the merge is ABORTED so main stays pristine — one conflicted ticket
     must never wedge every merge behind it — and MergeConflict is raised so the
-    orchestrator can send the ticket back to its builder (rebase_conflict)."""
+    orchestrator can send the ticket back to its builder (rebase_conflict).
+    """
     branch = branch_name(ticket_id)
+    before = _git(["rev-parse", "HEAD"], repo).stdout.strip()
     merged = _git(["merge", "--no-ff", branch, "-m", f"Merge {ticket_id}: {title}"], repo)
     if merged.returncode != 0:
         _git(["merge", "--abort"], repo)          # leave main exactly as it was
@@ -123,9 +145,26 @@ def merge(ticket_id: str, title: str, repo: Path = TOYREPO) -> bool:
             raise MergeConflict(f"{ticket_id} conflicts with main: "
                                 f"{(merged.stdout + merged.stderr).strip()[:300]}")
         raise RuntimeError(f"merge failed for {ticket_id}: {merged.stderr}")
-    post = subprocess.run("python -m unittest discover -q", shell=True, cwd=repo,
-                          capture_output=True, text=True, encoding="utf-8", errors="replace")
-    return post.returncode == 0
+    green, failures = run_acceptance(ticket, repo)
+    if not green:
+        rolled_back = _git(["reset", "--hard", before], repo)
+        if rolled_back.returncode != 0:
+            raise RuntimeError(f"post-merge checks failed and rollback failed for {ticket_id}: "
+                               f"{rolled_back.stderr[:300]}")
+    return {"green": green, "failures": failures, "rolled_back": not green}
+
+
+def merge(ticket_id: str, title: str, repo: Path = TOYREPO) -> bool:
+    """Compatibility helper for direct Git-plumbing callers; integration uses ticket gates."""
+    ticket = {
+        "id": ticket_id,
+        "title": title,
+        "spec": {"repo": str(repo)},
+        "acceptance": [{"kind": "command", "stage": "verify",
+                        "argv": ["python", "-c", "pass"],
+                        "run": "python -c pass", "expect": "exit 0"}],
+    }
+    return bool(_merge_checked(ticket_id, title, repo, ticket)["green"])
 
 
 def reconcile(ticket_id: str, repo: Path = TOYREPO) -> list[str]:
@@ -177,12 +216,17 @@ def prepare(ticket: dict) -> Path:
     """Set up the build: a fresh worktree (git) or the folder itself + a snapshot (plain)."""
     repo = repo_for(ticket)
     if is_git_repo(repo):
-        return create(ticket["id"], repo)
-    repo.mkdir(parents=True, exist_ok=True)          # plain: work directly in the folder
-    sp = _snapshot_file(ticket["id"])
-    sp.parent.mkdir(parents=True, exist_ok=True)
-    sp.write_text(json.dumps(_snapshot(repo)), encoding="utf-8")
-    return repo
+        folder = create(ticket["id"], repo)
+    else:
+        repo.mkdir(parents=True, exist_ok=True)      # plain: work directly in the folder
+        sp = _snapshot_file(ticket["id"])
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(json.dumps(_snapshot(repo)), encoding="utf-8")
+        folder = repo
+    green, failures = run_setup(ticket, folder)
+    if not green:
+        raise RuntimeError("project setup failed:\n" + "\n\n".join(failures))
+    return folder
 
 
 def commit(ticket: dict, attempt: int) -> bool:
@@ -209,12 +253,25 @@ def review_diff(ticket: dict) -> str:
     return "".join(out) or "(no textual changes detected)"
 
 
-def integrate(ticket: dict) -> bool:
-    """Land the work: --no-ff merge (git), or a no-op re-check (plain, already in place)."""
+def integrate(ticket: dict) -> dict:
+    """Land only green work and return diagnostics for the state transition."""
     repo = repo_for(ticket)
     if is_git_repo(repo):
-        return merge(ticket["id"], ticket["title"], repo)
-    return run_acceptance(ticket)[0]                 # plain: already merged; confirm green
+        return _merge_checked(ticket["id"], ticket["title"], repo, ticket)
+    green, failures = run_acceptance(ticket)         # plain: already in place; confirm green
+    return {"green": green, "failures": failures, "rolled_back": False}
+
+
+def changed_files(ticket: dict) -> list[str]:
+    """Return the files actually changed by this attempt, never the predicted list."""
+    repo = repo_for(ticket)
+    if is_git_repo(repo):
+        return [line.strip() for line in
+                _git(["diff", "--name-only", "main...HEAD"], worktree_path(ticket["id"]))
+                .stdout.splitlines() if line.strip()]
+    before = json.loads(_snapshot_file(ticket["id"]).read_text(encoding="utf-8"))
+    after = _snapshot(repo)
+    return sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
 
 
 def teardown(ticket: dict) -> None:

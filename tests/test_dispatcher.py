@@ -11,6 +11,12 @@ class Footprint(unittest.TestCase):
 
     def test_missing_is_empty(self):
         self.assertEqual(footprint({}), set())
+
+    def test_shared_integration_files_are_reserved(self):
+        ticket = {"spec": {"files": ["src/card.astro"],
+                           "shared_files": ["src/pages/index.astro"]}}
+        self.assertEqual(footprint(ticket),
+                         {"src/card.astro", "src/pages/index.astro"})
         self.assertEqual(footprint({"spec": {}}), set())
 
 

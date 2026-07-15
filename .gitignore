@@ -8,3 +8,8 @@ venv/
 .test-tmp/
 runs/
 sandboxes/
+
+# Independent, reproducible Git fixtures (create with scripts/bootstrap_fixtures.py).
+toyrepo/
+webproject/
+openai_demo_repo/

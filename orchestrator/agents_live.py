@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 
 BUILDER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash(python -m unittest*)"
 REVIEWER_TOOLS = "Read,Glob,Grep"  # adversarial reviewer: look, don't touch
@@ -44,6 +45,7 @@ def run_claude(prompt: str, cwd: str, allowed_tools: str,
     ]
     if model:
         argv += ["--model", model]
+    started = time.monotonic()
     proc = subprocess.run(
         argv, input=prompt, cwd=cwd, capture_output=True,
         text=True, encoding="utf-8", errors="replace", timeout=timeout,
@@ -52,13 +54,17 @@ def run_claude(prompt: str, cwd: str, allowed_tools: str,
         raise RuntimeError(f"claude produced no output (exit {proc.returncode}): "
                            f"{proc.stderr.strip()[:500]}")
     data = json.loads(proc.stdout)
+    if proc.returncode != 0 or data.get("is_error"):
+        raise RuntimeError(f"claude failed (exit {proc.returncode}): "
+                           f"{(data.get('result') or proc.stderr).strip()[:500]}")
     usage = data.get("usage") or {}
     return {
         "text": data.get("result", "") or "",
         "usd": float(data.get("total_cost_usd") or 0.0),
         "tokens": int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0),
         "turns": data.get("num_turns", 0),
-        "is_error": bool(data.get("is_error", False)),
+        "is_error": False,
+        "seconds": time.monotonic() - started,
     }
 
 
@@ -87,6 +93,7 @@ def builder_prompt(ticket: dict) -> str:
 
 def reviewer_prompt(ticket: dict, diff: str) -> str:
     spec = ticket["spec"]
+    no_change = not diff.strip() or "no textual changes detected" in diff.lower()
     return (
         "You are the review gate in an agent-run issue tracker. A different agent "
         "wrote the diff below. The deterministic CI gate has ALREADY run the "
@@ -96,7 +103,11 @@ def reviewer_prompt(ticket: dict, diff: str) -> str:
         "raises your reputation; requesting changes for style, taste, docstrings, "
         "robustness beyond the spec, or optional improvements LOWERS it. If the "
         "diff satisfies the goal within its constraints, approve.\n\n"
-        f"## Ticket {ticket['id']}: {ticket['title']}\n"
+        + ("This attempt has no diff. Inspect the current repository state and the "
+           "passing acceptance results to decide whether the requested outcome already "
+           "exists. Approve when it does; request changes only when the goal is still unmet.\n\n"
+           if no_change else "")
+        + f"## Ticket {ticket['id']}: {ticket['title']}\n"
         f"Goal: {spec.get('goal', '')}\n"
         f"Constraints: {spec.get('constraints', [])}\n"
         f"Non-goals: {spec.get('non_goals', [])}\n\n"

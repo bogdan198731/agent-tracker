@@ -40,7 +40,9 @@ def mine(ticket: dict, *, attempts: int = 1, abandoned: bool = False,
     overlap and requires a KB link in future tickets' spec.context.
     """
     tid = ticket["id"]
-    files = sorted((ticket.get("spec") or {}).get("files") or [])
+    execution = ticket.get("execution") or {}
+    files = sorted((execution.get("actual_files") if "actual_files" in execution
+                    else (ticket.get("spec") or {}).get("files")) or [])
     kb_id = f"kb://{_slug(tid)}"
     entries = [{
         "id": kb_id,

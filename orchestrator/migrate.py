@@ -37,6 +37,15 @@ insert into allowed_transitions (from_state, to_state, trigger_name, actor)
 values ('queued', 'blocked', 'sandbox_failed', 'system')
 on conflict (from_state, trigger_name) do nothing;
 
+-- a failed gate after merge is rolled back and must never become done
+insert into allowed_transitions (from_state, to_state, trigger_name, actor) values
+  ('in_progress', 'in_progress', 'worker_failed_retry', 'system'),
+  ('in_progress', 'blocked', 'worker_failed_exhausted', 'system'),
+  ('merging', 'in_progress', 'post_merge_checks_failed', 'ci'),
+  ('merging', 'blocked', 'post_merge_checks_exhausted', 'ci')
+on conflict (from_state, trigger_name) do update
+set to_state = excluded.to_state, actor = excluded.actor;
+
 -- the 5-arg record_spend is replaced by a 6-arg version with a defaulted role;
 -- drop the old overload so calls stay unambiguous
 drop function if exists record_spend(text, int, bigint, numeric, int);

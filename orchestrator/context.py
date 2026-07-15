@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import sandbox
+from . import projects, sandbox
 
 FILENAME = "CONTEXT.md"
 PROMPT_LIMIT = 3500  # chars of context injected into a builder prompt
@@ -37,14 +37,39 @@ def gather(cur, repo: str) -> dict:
     epics = [r for r in rows if r["type"] == "epic"]
     feats = [r for r in rows if r["type"] != "epic"]
 
-    goals = [(e["spec"] or {}).get("goal") or e["title"] for e in epics]
-    decisions = [d for e in epics for d in (e["spec"] or {}).get("decisions") or []]
+    goals = list(dict.fromkeys((e["spec"] or {}).get("goal") or e["title"] for e in epics))
+    raw_decisions = [d for e in epics for d in (e["spec"] or {}).get("decisions") or []]
+    decisions = []
+    seen_decisions = set()
+    for decision in raw_decisions:
+        key = ((decision.get("q") or "").strip(), (decision.get("a") or "").strip())
+        if key not in seen_decisions:
+            seen_decisions.add(key)
+            decisions.append({"q": key[0], "a": key[1]})
+
+    warnings = []
+    facts = None
+    try:
+        profile = projects.detect(repo)
+        facts = {"stack": profile.stack,
+                 "checks": [item["run"] for item in profile.checks],
+                 "shared_files": list(profile.shared_files)}
+        hinted = projects.hint_from_answers(decisions)
+        if hinted and hinted != profile.stack:
+            warnings.append(f"Planning decision says {hinted}, but the repository is {profile.stack}.")
+    except ValueError as exc:
+        warnings.append(str(exc))
 
     modules: dict[str, dict] = {}
     for t in feats:
         if t["state"] != "done":
             continue
-        for f in (t["spec"] or {}).get("files") or []:
+        execution = t["execution"] or {}
+        if "actual_files" in execution:
+            files = execution["actual_files"] or []
+        else:
+            files = [f for f in (t["spec"] or {}).get("files") or [] if (Path(repo) / f).exists()]
+        for f in files:
             modules[f] = {"file": f, "ticket": t["id"],
                           "goal": (t["spec"] or {}).get("goal") or t["title"]}
 
@@ -72,6 +97,7 @@ def gather(cur, repo: str) -> dict:
                 "attempts": (t["execution"] or {}).get("attempt") or 1}
                for t in feats]
     return {"repo": repo, "goals": goals, "decisions": decisions,
+            "facts": facts, "warnings": warnings,
             "modules": sorted(modules.values(), key=lambda m: m["file"]),
             "issues": issues, "gotchas": gotchas, "history": history}
 
@@ -81,6 +107,16 @@ def render(project: dict) -> str:
     out = [_HEADER]
     if project.get("goals"):
         out.append("\n## Goal\n" + "\n".join(f"- {g}" for g in project["goals"]))
+    if project.get("facts"):
+        facts = project["facts"]
+        out.append("\n## Verified project facts\n"
+                   f"- **Stack:** {facts['stack']}\n"
+                   f"- **Required checks:** {', '.join(facts['checks']) or 'none'}\n"
+                   f"- **Shared integration files:** "
+                   f"{', '.join(facts['shared_files']) or 'none detected'}")
+    if project.get("warnings"):
+        out.append("\n## Context warnings\n" + "\n".join(
+            f"- {warning}" for warning in project["warnings"]))
     if project.get("decisions"):
         out.append("\n## Decisions (from the planning interview — binding)\n"
                    + "\n".join(f"- **{d['q']}** {d['a']}" for d in project["decisions"]))

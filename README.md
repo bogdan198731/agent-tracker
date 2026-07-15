@@ -39,14 +39,18 @@ folder**, difficulty, an irreversible flag) — it POSTs to `/api/ticket`, which
 lint-valid ticket in `draft`; the server rejects a task with no goal so it can't stall
 silently. `files` feeds the conflict-aware scheduler; `irreversible` forces a required
 human approval. The **target folder** is the git repo a *live* run generates code in
-(stored as `spec.repo`, validated to be a git repo) — per ticket, overriding the global
+(stored as `spec.repo`, with its stack and gates validated) — per ticket, overriding the global
 `AGENT_TRACKER_REPO`; leave it blank to use the default. So two tickets can build in two
-different projects in the same fleet. A task with a target folder also gets a real test
-gate (`python -m unittest discover -q`) instead of the sim's trivially-passing `true`.
+different projects in the same fleet. A task with a target folder gets that project's
+real lint/test/build scripts; unknown stacks are rejected until explicitly configured.
 
-The folder doesn't have to be a git repo. It's auto-detected: a **git repo** builds in an
+The folder must be an existing, detectable project (Python, Node, Astro, Angular, Maven,
+Gradle, Rust, or Go), or contain an explicit `.agent-tracker.json` based on
+`.agent-tracker.example.json`. Its real package scripts/toolchain become the setup and
+acceptance gates; a planning answer that says Angular cannot silently target an Astro
+repo. A **git repo** builds in an
 isolated worktree on a `tickets/<id>` branch and merges back (full isolation + history); a
-**plain folder** (or one that doesn't exist yet) is edited **in place** — no `.git`
+**plain project folder** is edited **in place** — no `.git`
 created, no branch, no merge — with the reviewer's diff computed from a before/after
 snapshot. Plain mode is "just local work"; the tradeoff is no isolation, so keep one live
 task per plain folder. Want isolation without touching git yourself? Tick **git init the
@@ -96,7 +100,7 @@ the default, non-marketplace mode.)
 | `orchestrator/seed_live.py` | Seeds one live-shaped ticket (TCK-201, implement `clamp()`) for the DB-driven live backend. |
 | `orchestrator/dispatcher.py` | Conflict-aware, WIP-limited dispatch (design §8.5): a pure `may_dispatch()` predicate shared by the DB loop, the demo, and the tests. |
 | `orchestrator/postmortem.py` | The learning loop (design §8.4): pure `mine()` turns a shipped ticket into KB entries + learned spec-lint rules. |
-| `orchestrator/planner.py` | The planner agent (design §5): pure `plan()` decomposes an epic into linked child tickets (footprints + `blocked_by`) from one injectable LLM call. |
+| `orchestrator/planner.py` / `projects.py` | Stack-aware planning: repository facts and real gates are detected before the model call; proposed files and dependency links are then validated deterministically. |
 | `orchestrator/pool.py` | Async execution pool: runs the slow build/review/CI steps off the tick thread so disjoint tickets build concurrently. Inline in sim (unchanged), a WIP-sized thread pool in live. |
 | `orchestrator/calibrate.py` | Agent calibration: one fixed benchmark build through the real dispatch path, graded, with `true_cost` derived from the measured spend. |
 | `orchestrator/context.py` | Per-project `CONTEXT.md`: decisions, module map, gotchas, known issues — regenerated from the tracker after merges/escalations and injected into builder prompts. |
@@ -115,7 +119,8 @@ the default, non-marketplace mode.)
 ## Quickstart (no infrastructure needed)
 
 ```powershell
-python -m pip install -r requirements.txt
+python -m pip install -e .
+python scripts/bootstrap_fixtures.py  # independent demo Git repos + baseline tags
 python demo.py                        # narrated lifecycle: happy path, retries, escalation
 python -m unittest discover -v       # complete unit suite
 ```
@@ -171,6 +176,17 @@ when you register), keeping secrets out of the database per the design's secrets
 principle. Turn on **marketplace** and each agent bids; cost comes from the endpoint's
 `usage` (a local endpoint is free), so the budget guard and reputation work unchanged.
 
+### Codex diagnostics and limits
+
+The dashboard probes `codex --version` and `codex login status` for registered Codex
+agents and shows a green/red health dot. Codex JSON events stream into the ticket's live
+log, nonzero exits fail even if a partial final message exists, timeouts terminate the
+whole process tree, and input/output usage plus real wall-clock and queue time are
+recorded. Tune `AGENT_TRACKER_CODEX_TIMEOUT` (seconds, default 900) and
+`AGENT_TRACKER_CODEX_WIP` (default 1). If the error mentions `.codex/state_5.sqlite`, the
+tracker is running inside a sandbox that cannot write the Codex home; run the server in
+a normal terminal or set `CODEX_HOME` to a writable, authenticated location.
+
 Verified credential-free: `python demo_openai_live.py` runs a **non-Claude** agent through
 the whole system against a local mock endpoint (`tests/mock_openai.py`) — it won the auction,
 drove the OpenAI function-calling loop (write file → run tests → done), passed the CI gate,
@@ -196,11 +212,9 @@ commands run as the CI gate → reviewer agent cross-examines the diff (read-onl
 cost is tracked against the ticket's `cost_usd_cap` and blows the budget-guard fuse if
 exceeded. A verified run completed in 1 attempt for $0.09.
 
-Field note: with a naive "adversarial reviewer" prompt, the reviewer requested changes
-twice on a correct 20-line diff, the builder refused to churn (no diff), and the ticket
-correctly escalated to a human — nitpick-inflation, exactly the failure mode section
-8.3 of the design doc predicts. Scoring the reviewer on *confirmed catches only* (see
-the prompt in `agents_live.py`) fixed it: findings noted, noise ignored, approve.
+An empty diff is not automatically escalated: CI and the independent reviewer verify
+whether the requested outcome already exists. This makes integration and repeat tickets
+legitimate no-ops without weakening the deterministic gates.
 
 ## Live mode from the database (both rails joined)
 
@@ -293,7 +307,7 @@ passed to the decomposition as **binding decisions**, stored on the epic
 epic gets zero questions and plans immediately; editing the goal clears stale questions.
 
 ```powershell
-python -m unittest tests.test_planner -v                 # 12 tests, no model, zero cost
+python -m unittest tests.test_planner -v                 # no model, zero cost
 ```
 
 Verified end-to-end against a credential-free mock endpoint: an epic ("calculator with a
@@ -328,8 +342,10 @@ even shows one module's build commit landing between the other's build and merge
 ## Conflict-aware scheduling (parallelism without merge storms)
 
 The dispatcher runs tickets in parallel but holds any ticket whose predicted file
-footprint (`spec.files`) overlaps one already in flight — disjoint work parallelizes,
-overlapping work serializes. A WIP limit (`AGENT_TRACKER_WIP`, default 3) caps the pool.
+footprint (`spec.files` plus explicit shared integration entrypoints) overlaps one already
+in flight — disjoint work parallelizes, overlapping work serializes. A WIP limit
+(`AGENT_TRACKER_WIP`, default 2) caps the pool; Codex has its own provider cap
+(`AGENT_TRACKER_CODEX_WIP`, default 1).
 
 ```powershell
 python scheduling_demo.py                              # in-memory Gantt, zero cost
@@ -360,15 +376,14 @@ The UI reflects this: several **build live** buttons can run concurrently (they 
 live pool), and **build epic live** runs a whole plan's children through it at once; a
 simulated **Run** stays exclusive, since sim and live share the backend.
 
-Live builds are also *watchable*: the OpenAI-compatible runner streams a play-by-play log
+Live builds are also *watchable*: the OpenAI-compatible and Codex runners stream a play-by-play log
 (`attempt-<n>-builder-log.md` — every tool call, result, and the final message) as it
 works, and the ticket detail modal tails it while the build runs (cards pulse, the log
 auto-scrolls). Verified credential-free: the log grew across five samples mid-build and
-the detail API served it in flight. (Claude CLI runs don't stream — output is captured
-at exit.)
+the detail API served it in flight. Claude CLI output is captured at exit.
 
 ```powershell
-python -m unittest tests.test_pool tests.test_server_runs   # 10 tests, no agents, $0
+python -m unittest tests.test_pool tests.test_server_runs   # no agents, $0
 ```
 
 Verified against the DB with a deliberately slow (still simulated) build step: three
@@ -393,7 +408,7 @@ architecture, decisions and known issues instead of a cold folder — and agents
 never to edit it by hand (the fleet overwrites it).
 
 ```powershell
-python -m unittest tests.test_context -v     # 8 tests, no model, $0
+python -m unittest tests.test_context -v     # no model, $0
 ```
 
 Verified credential-free end-to-end: planning seeded the file with the interview's

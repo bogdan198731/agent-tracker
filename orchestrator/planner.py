@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
+
+from orchestrator import projects
 
 DIFFICULTIES = {"easy", "medium", "hard"}
 
@@ -58,7 +61,8 @@ def interview(goal: str, propose_fn, max_questions: int = 5) -> list[dict]:
 
 
 def decomposition_prompt(goal: str, repo: str | None = None, max_tickets: int = 6,
-                         answers: list[dict] | None = None) -> str:
+                         answers: list[dict] | None = None,
+                         profile: projects.ProjectProfile | None = None) -> str:
     decided = "\n".join(f"- {a['q']}\n  answer: {a['a']}"
                         for a in (answers or []) if (a.get("a") or "").strip())
     return (
@@ -67,14 +71,19 @@ def decomposition_prompt(goal: str, repo: str | None = None, max_tickets: int = 
         "implement — in parallel where possible.\n\n"
         f"## Epic\n{goal}\n"
         + (f"\n## Target repo\n{repo}\n" if repo else "")
+        + (f"\n## Verified project facts (binding)\n{projects.describe(profile)}\n"
+           if profile else "")
         + (f"\n## Decisions (binding — the human answered these)\n{decided}\n" if decided else "")
         + f"\nReturn ONLY a JSON array (no prose, no markdown) of at most {max_tickets} "
         'tickets. Each element is an object: {"title": short label, "goal": one '
         'outcome-oriented sentence a test could check, "files": [file paths this '
-        'ticket will create or edit], "difficulty": "easy"|"medium"|"hard", '
+        'ticket will create or edit], "shared_files": [integration entrypoints from '
+        'the verified facts this ticket must edit], "difficulty": "easy"|"medium"|"hard", '
         '"blocked_by": [titles of tickets that must finish first]}. Give each ticket a '
         "distinct file footprint so they can run in parallel; use blocked_by only for "
-        "real dependencies (e.g. a CLI that imports modules built by other tickets)."
+        "real dependencies (e.g. a CLI that imports modules built by other tickets). "
+        "Never invent paths from a different framework. Put shared routing/composition "
+        "changes in a final integration ticket that depends on the component tickets."
     )
 
 
@@ -89,28 +98,39 @@ def parse_plan(text: str) -> list[dict]:
     return plan
 
 
-def build_tickets(epic_id: str, proposed: list[dict], repo: str | None = None) -> list[dict]:
+def build_tickets(epic_id: str, proposed: list[dict], repo: str | None = None,
+                  profile: projects.ProjectProfile | None = None) -> list[dict]:
     """Turn proposed tickets into insertable rows: stable ids, resolved dependency
     links (title -> id), footprints, a real-or-trivial acceptance gate."""
     ids = {_norm(p.get("title")): f"{epic_id}-{i}" for i, p in enumerate(proposed, 1)}
-    check = "python -m unittest discover -q" if repo else "true"
+    if repo and profile is None:
+        profile = projects.detect(repo)
+    profile = profile or projects.ProjectProfile("unspecified", None)
     out = []
     for i, p in enumerate(proposed, 1):
         if not (p.get("goal") or "").strip():
             raise ValueError(f"planned ticket '{p.get('title', '?')}' has no goal")
         tid = f"{epic_id}-{i}"
+        files = [str(f).strip() for f in (p.get("files") or []) if str(f).strip()]
+        shared = [str(f).strip() for f in (p.get("shared_files") or []) if str(f).strip()]
+        projects.validate_files([*files, *shared], profile.stack)
+        known_shared = set(profile.shared_files)
+        shared = list(dict.fromkeys([*shared, *(f for f in files if f in known_shared)]))
         spec = {"goal": p["goal"].strip(),
                 "difficulty": p.get("difficulty") if p.get("difficulty") in DIFFICULTIES else "medium",
-                "files": [f for f in (p.get("files") or []) if f]}
+                "files": files,
+                "stack": profile.stack,
+                "project_checks": [item["run"] for item in profile.checks]}
+        if shared:
+            spec["shared_files"] = shared
         if repo:
-            spec["repo"] = repo
+            spec["repo"] = str(Path(repo).expanduser().resolve())
         blocked = [ids[_norm(b)] for b in (p.get("blocked_by") or [])
                    if _norm(b) in ids and ids[_norm(b)] != tid]
         out.append({
             "id": tid, "title": (p.get("title") or tid).strip(), "parent_id": epic_id,
             "spec": spec, "blocked_by": blocked,
-            "acceptance": [{"kind": "command", "run": check, "expect": "exit 0"},
-                           {"kind": "review", "approver": "agent:reviewer"}],
+            "acceptance": profile.acceptance(),
         })
     return out
 
@@ -119,8 +139,9 @@ def plan(epic_id: str, goal: str, propose_fn, repo: str | None = None,
          max_tickets: int = 6, answers: list[dict] | None = None) -> list[dict]:
     """Ask the model to decompose the epic (honoring any interview answers), then
     validate + link the tickets."""
-    text = propose_fn(decomposition_prompt(goal, repo, max_tickets, answers))
-    return build_tickets(epic_id, parse_plan(text), repo)
+    profile = projects.detect(repo, projects.hint_from_answers(answers)) if repo else None
+    text = propose_fn(decomposition_prompt(goal, repo, max_tickets, answers, profile))
+    return build_tickets(epic_id, parse_plan(text), repo, profile)
 
 
 def sim_interview(_prompt: str) -> str:

@@ -32,7 +32,8 @@ except ImportError:  # pragma: no cover
     raise SystemExit('the UI needs: pip install "psycopg[binary]"')
 
 from orchestrator import orchestrator as orch  # noqa: E402
-from orchestrator import backends, calibrate, context, planner, pool, runners, sandbox  # noqa: E402
+from orchestrator import (backends, calibrate, codex_live, context, dispatcher, planner,
+                          pool, projects, runners, sandbox)  # noqa: E402
 
 DSN = orch.DSN
 INDEX_PATH = Path(__file__).parent / "index.html"
@@ -45,7 +46,7 @@ _run_state: dict = {"sim": False, "live": set()}   # live = set of ticket ids in
 _SIM_BACKEND = orch.BACKEND            # the simulated backend the UI uses by default
 _SIM_POOL = orch.POOL                  # inline pool that pairs with the sim backend
 _LIVE_BACKEND = backends.LiveBackend()  # real agents, for the per-ticket Build live button
-_LIVE_POOL = pool.select(True, 8)      # WIP-sized thread pool: concurrent live builds
+_LIVE_POOL = pool.select(True, dispatcher.WIP_LIMIT)
 
 BUDGET = {"tokens": 2_000_000, "wall_clock_minutes": 45, "attempts": 3, "cost_usd_cap": 15}
 ACCEPT = [{"kind": "test", "run": "true", "expect": "exit 0"},
@@ -100,11 +101,13 @@ def snapshot(conn) -> dict:
         epics = cur.fetchall()
     live = _run_state["live"]
     label = "run" if _run_state["sim"] else (f"building {', '.join(sorted(live))}" if live else "")
+    codex_used = any(runners.provider_of(a.get("model")) == "codex" for a in agents)
+    health = {"codex": codex_live.health()} if codex_used else {}
     return {"tickets": tickets, "events": events, "spend_total": spend,
             "agents": agents, "human_queue": human_queue, "counts": counts,
             "epics": epics, "building": sorted(live),
             "running": _run_state["sim"] or bool(live), "running_label": label,
-            "market": orch.MARKET}
+            "market": orch.MARKET, "health": health}
 
 
 DIFFICULTIES = {"easy", "medium", "hard"}
@@ -136,7 +139,7 @@ def ticket_detail(conn, ticket_id: str) -> dict:
         cur.execute("""select kind, actor, payload, to_char(created_at,'HH24:MI:SS') as t
                        from events where ticket_id = %s order by seq""", (ticket_id,))
         events = cur.fetchall()
-        cur.execute("""select attempt, tokens, usd::float as usd, role
+        cur.execute("""select attempt, tokens, usd::float as usd, role, wall_clock_seconds
                        from spend_ledger where ticket_id = %s order by seq""", (ticket_id,))
         spend_rows = cur.fetchall()
         cur.execute("""select id, source_ticket from kb_entries
@@ -221,11 +224,16 @@ def create_ticket(conn, data: dict) -> dict:
             git_init(p)
         # A git repo builds in an isolated worktree; any other folder is edited in
         # place (plain mode) and created if it doesn't exist yet.
-        spec["repo"] = repo
-    # A real target folder gets a real test gate; sim-only tasks pass trivially.
-    check = "python -m unittest discover -q" if repo else "true"
-    acceptance = [{"kind": "command", "run": check, "expect": "exit 0"},
-                  {"kind": "review", "approver": "agent:reviewer"}]
+        profile = projects.detect(p)
+        projects.validate_files(files, profile.stack)
+        spec.update({"repo": str(profile.root), "stack": profile.stack,
+                     "project_checks": [item["run"] for item in profile.checks]})
+        shared = [f for f in files if f in set(profile.shared_files)]
+        if shared:
+            spec["shared_files"] = shared
+        acceptance = profile.acceptance()
+    else:
+        acceptance = [{"kind": "review", "approver": "agent:reviewer"}]
     if irreversible:
         acceptance.append({"kind": "human_approval", "required": True})
     risk = {"level": "high" if irreversible else "low", "irreversible": irreversible}

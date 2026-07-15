@@ -20,6 +20,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.request
 from pathlib import Path
 
@@ -76,7 +77,7 @@ def run_builder(ticket: dict, worktree: str) -> dict:
     return _openai_agent(agents_live.builder_prompt(ticket), worktree, model,
                          read_only=False, max_turns=25, agent_id=ex.get("assignee"),
                          base=ep.get("base"), price=ep.get("price"),
-                         log=_live_log(ticket, "builder"))
+                         log=_live_log(ticket, "builder"), acceptance=ticket.get("acceptance"))
 
 
 def run_planner(prompt: str) -> str:
@@ -106,7 +107,7 @@ def run_reviewer(ticket: dict, worktree: str, diff: str) -> dict:
         return codex_live.run_reviewer(ticket, worktree, diff, model=model)
     res = _openai_agent(agents_live.reviewer_prompt(ticket, diff), worktree, model,
                         read_only=True, max_turns=12, agent_id="reviewer",
-                        log=_live_log(ticket, "reviewer"))
+                        log=_live_log(ticket, "reviewer"), acceptance=ticket.get("acceptance"))
     return {**res, "verdict": agents_live.parse_verdict(res["text"]), "notes": res["text"]}
 
 
@@ -143,7 +144,8 @@ def _safe(worktree: Path, rel: str) -> Path:
     return p
 
 
-def _exec_tool(name: str, args: dict, worktree: Path) -> str:
+def _exec_tool(name: str, args: dict, worktree: Path,
+               acceptance: list[dict] | None = None) -> str:
     if name == "list_files":
         return "\n".join(sorted(
             str(p.relative_to(worktree)) for p in worktree.rglob("*")
@@ -159,10 +161,21 @@ def _exec_tool(name: str, args: dict, worktree: Path) -> str:
         target.write_text(args.get("content", ""), encoding="utf-8")
         return f"wrote {args['path']} ({len(args.get('content',''))} bytes)"
     if name == "run_tests":
-        r = subprocess.run("python -m unittest discover -q", shell=True, cwd=worktree,
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=120)
-        return f"exit {r.returncode}\n{(r.stdout + r.stderr)[-2000:]}"
+        checks = [item for item in (acceptance or [])
+                  if item.get("kind") in ("command", "test")
+                  and (item.get("stage") or "verify") == "verify"]
+        if not checks:
+            checks = [{"argv": ["python", "-m", "unittest", "discover", "-q"],
+                       "run": "python -m unittest discover -q", "timeout": 120}]
+        output, code = [], 0
+        for item in checks:
+            r = subprocess.run(item.get("argv") or item["run"],
+                               shell=not bool(item.get("argv")), cwd=worktree,
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=int(item.get("timeout") or 300))
+            output.append(f"$ {item['run']}\nexit {r.returncode}\n{r.stdout}{r.stderr}")
+            code = code or r.returncode
+        return f"exit {code}\n" + "\n".join(output)[-4000:]
     return f"(unknown tool: {name})"
 
 
@@ -199,7 +212,8 @@ def _brief(s: str, n: int = 200) -> str:
 
 def _openai_agent(prompt: str, worktree: str, model: str, read_only: bool, max_turns: int,
                   agent_id: str | None = None, base: str | None = None,
-                  price: float | None = None, log: Path | None = None) -> dict:
+                  price: float | None = None, log: Path | None = None,
+                  acceptance: list[dict] | None = None) -> dict:
     base_url = base or OPENAI_BASE          # per-agent endpoint, else the global default
     key = _resolve_key(agent_id)
     wt = Path(worktree)
@@ -214,6 +228,7 @@ def _openai_agent(prompt: str, worktree: str, model: str, read_only: bool, max_t
     if log is not None:                     # fresh log per attempt — the UI tails this
         log.write_text(f"# live · {agent_id or 'agent'} · {model}\n", encoding="utf-8")
     tokens, text, turns = 0, "", 0
+    started = time.monotonic()
     for turns in range(1, max_turns + 1):
         data = _chat(model, messages, tools, base_url, key)
         tokens += int((data.get("usage") or {}).get("total_tokens") or 0)
@@ -234,7 +249,7 @@ def _openai_agent(prompt: str, worktree: str, model: str, read_only: bool, max_t
             except json.JSONDecodeError:
                 args = {}
             _append(log, f"turn {turns} → {fn['name']} {_brief(json.dumps(args), 120)}")
-            result = _exec_tool(fn["name"], args, wt)
+            result = _exec_tool(fn["name"], args, wt, acceptance)
             _append(log, f"         ← {_brief(result)}")
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                              "content": result})
@@ -242,4 +257,5 @@ def _openai_agent(prompt: str, worktree: str, model: str, read_only: bool, max_t
     local = "localhost" in base_url or "127.0.0.1" in base_url
     ppm = PRICE_PER_MTOK if price is None else price
     usd = 0.0 if local else round(tokens / 1_000_000 * ppm, 4)
-    return {"text": text, "usd": usd, "tokens": tokens, "turns": turns, "is_error": False}
+    return {"text": text, "usd": usd, "tokens": tokens, "turns": turns,
+            "is_error": False, "seconds": time.monotonic() - started}

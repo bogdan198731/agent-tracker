@@ -6,7 +6,9 @@ A live model is exercised separately against the mock endpoint in test_runners.
 """
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from orchestrator import planner
 
@@ -47,12 +49,17 @@ class BuildTickets(unittest.TestCase):
             for j in range(i + 1, len(foots)):
                 self.assertEqual(foots[i] & foots[j], set())  # can run in parallel
 
-    def test_acceptance_gate_depends_on_repo_mode(self):
-        cmd_git = self._plan(repo="/some/repo")[0]["acceptance"][0]["run"]
-        cmd_none = self._plan(repo=None)[0]["acceptance"][0]["run"]
-        self.assertEqual(cmd_git, "python -m unittest discover -q")
-        self.assertEqual(cmd_none, "true")               # no repo -> trivial-but-passing gate
-        self.assertIn("repo", self._plan(repo="/some/repo")[0]["spec"])
+    def test_acceptance_gate_depends_on_detected_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            planned = self._plan(repo=td)
+            cmd_git = planned[0]["acceptance"][0]["run"]
+            self.assertEqual(cmd_git, "python -m unittest discover -q")
+            self.assertEqual(planned[0]["spec"]["stack"], "python")
+            self.assertIn("repo", planned[0]["spec"])
+        self.assertEqual(self._plan(repo=None)[0]["acceptance"],
+                         [{"kind": "review", "approver": "agent:reviewer"}])
         self.assertNotIn("repo", self._plan(repo=None)[0]["spec"])
 
     def test_unknown_difficulty_falls_back_to_medium(self):
@@ -114,6 +121,24 @@ class Interview(unittest.TestCase):
         planner.plan("EPIC-9", "build x", spy,
                      answers=[{"q": "Lang?", "a": "Rust"}])
         self.assertIn("Rust", seen["prompt"])
+
+    def test_plan_includes_verified_project_facts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "package.json").write_text(json.dumps({
+                "scripts": {"build": "astro build"},
+                "dependencies": {"astro": "latest"},
+            }), encoding="utf-8")
+            seen = {}
+
+            def spy(prompt):
+                seen["prompt"] = prompt
+                return planner.sim_propose(prompt)
+
+            planner.plan("EPIC-10", "build x", spy, repo=td,
+                         answers=[{"q": "Framework?", "a": "Astro"}])
+            self.assertIn("Verified project facts", seen["prompt"])
+            self.assertIn("Stack: astro", seen["prompt"])
 
 
 class PlanEndToEnd(unittest.TestCase):

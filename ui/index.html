@@ -434,7 +434,10 @@ function render(d){
     const col = rep<=1.15 ? "var(--green)" : rep<=2 ? "var(--amber)" : "var(--red)";
     const tc = a.true_cost||{};
     const cal = a.cal||{};
+    const ch = (a.model==="codex" || (a.model||"").startsWith("codex/")) ? d.health?.codex : null;
     let tip = (a.model||"") + (a.base ? " @ "+a.base : "");
+    if(ch) tip += `\nCodex CLI: ${ch.ok?"ready":"unavailable"}`
+      + (ch.version?` · ${ch.version}`:"") + (ch.error?` · ${ch.error}`:"");
     if(tc.easy!=null) tip += `\ncost profile: easy $${tc.easy} · med $${tc.medium} · hard $${tc.hard}`;
     if(cal.status==="done") tip += `\ncalibrated ${cal.at}: ${cal.passed?"PASSED":"FAILED"} · $${cal.usd} · ${cal.tokens} tok · ${cal.seconds}s`;
     else if(cal.status==="error") tip += `\ncalibration failed: ${cal.error||""}`;
@@ -444,7 +447,9 @@ function render(d){
            title="Benchmark this agent: one real build against its endpoint seeds its cost profile">cal</button>`;
     const mark = cal.status==="done" ? (cal.passed?` <span class="calok" title="calibration passed">✓</span>`
                                                   :` <span class="calbad" title="calibration failed">✗</span>`) : "";
-    return `<div class="agent"><span class="nm" title="${esc(tip)}">${a.id}${mark}</span>
+    const healthMark = ch ? (ch.ok ? ` <span class="calok" title="Codex CLI ready">●</span>`
+                                         : ` <span class="calbad" title="${esc(ch.error||'Codex CLI unavailable')}">●</span>`) : "";
+    return `<div class="agent"><span class="nm" title="${esc(tip)}">${a.id}${mark}${healthMark}</span>
       <span class="bar"><i style="width:${pct}%;background:${col}"></i></span>
       <span class="rp">${rep.toFixed(2)}</span>${calBtn}
       <button class="xbtn" onclick="delAgent('${a.id}')" aria-label="remove ${a.id}">&times;</button></div>`;
@@ -540,6 +545,9 @@ function renderDetail(d){
   if(ex.model) meta.push(esc(ex.model));
   if(ex.attempt) meta.push("attempt "+esc(ex.attempt));
   if(sp.difficulty) meta.push(esc(sp.difficulty));
+  if(ex.last_run?.seconds!=null) meta.push((+ex.last_run.seconds).toFixed(1)+"s agent");
+  if(ex.last_run?.queue_seconds>0.01) meta.push((+ex.last_run.queue_seconds).toFixed(1)+"s queued");
+  if(ex.no_change) meta.push("verified no-op");
 
   const files = (sp.files||[]).map(f=>`<code>${esc(f)}</code>`).join(" ");
   const nong = (sp.non_goals||[]).map(n=>esc(n)).join("; ");
@@ -556,7 +564,7 @@ function renderDetail(d){
   }).join("") || `<div class="empty">—</div>`;
 
   const spendRows = (spend.rows||[]).map(r=>
-    `<div class="tl"><span class="time">try ${esc(r.attempt)}</span><span class="k">$${(+r.usd).toFixed(4)} · ${esc(r.tokens)} tok</span></div>`
+    `<div class="tl"><span class="time">try ${esc(r.attempt)}</span><span class="k">${esc(r.role)} · $${(+r.usd).toFixed(4)} · ${esc(r.tokens)} tok · ${esc(r.wall_clock_seconds||0)}s</span></div>`
   ).join("") || `<div class="empty">no spend recorded</div>`;
 
   const transcripts = (d.transcripts||[]).map(tr=>

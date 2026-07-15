@@ -137,6 +137,39 @@ class MergeConflicts(unittest.TestCase):
             for tid in ("CF-1", "CF-2", "CF-3"):
                 sandbox.remove(tid, repo)
 
+    def test_red_post_merge_gate_rolls_main_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "proj"
+            repo.mkdir()
+            (repo / "ok.txt").write_text("base\n", encoding="utf-8")
+            for args in (["init", "-q"], ["checkout", "-q", "-b", "main"],
+                         ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                         ["add", "-A"], ["commit", "-q", "-m", "init"]):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+            before = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                                    check=True, capture_output=True, text=True).stdout.strip()
+            tid = "RED-1"
+            wt = sandbox.create(tid, repo)
+            (wt / "bad.txt").write_text("break gate\n", encoding="utf-8")
+            sandbox.stage_and_commit(tid, 1)
+            ticket = {
+                "id": tid, "title": "bad merge", "spec": {"repo": str(repo)},
+                "acceptance": [{"kind": "command", "stage": "verify",
+                                "run": "python rejects bad.txt",
+                                "argv": ["python", "-c", "import pathlib,sys; "
+                                         "sys.exit(pathlib.Path('bad.txt').exists())"]}],
+            }
+            try:
+                result = sandbox.integrate(ticket)
+                self.assertFalse(result["green"])
+                self.assertTrue(result["rolled_back"])
+                after = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                                       check=True, capture_output=True, text=True).stdout.strip()
+                self.assertEqual(after, before)
+                self.assertFalse((repo / "bad.txt").exists())
+            finally:
+                sandbox.remove(tid, repo)
+
 
 class PlainFolder(unittest.TestCase):
     def test_plain_folder_is_edited_in_place_without_git(self):
@@ -157,7 +190,7 @@ class PlainFolder(unittest.TestCase):
             self.assertTrue(sandbox.commit(ticket, 1))       # change detected
 
             self.assertIn("print('hi')", sandbox.review_diff(ticket))  # diff for reviewer
-            self.assertTrue(sandbox.integrate(ticket))       # no-op merge, re-check green
+            self.assertTrue(sandbox.integrate(ticket)["green"])  # no-op merge, re-check green
             sandbox.teardown(ticket)
             self.assertTrue((folder / "app.py").exists())    # folder untouched by teardown
 

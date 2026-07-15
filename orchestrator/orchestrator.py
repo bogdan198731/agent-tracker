@@ -162,7 +162,8 @@ def inflight_footprints(cur, exclude_id: str) -> list[tuple[str, set[str]]]:
         "select id, spec from tickets where state::text = any(%s) and id <> %s",
         (list(dispatcher.ACTIVE_STATES), exclude_id),
     )
-    return [(r["id"], set((r["spec"] or {}).get("files") or [])) for r in cur.fetchall()]
+    return [(r["id"], dispatcher.footprint({"spec": r["spec"] or {}}))
+            for r in cur.fetchall()]
 
 
 def transition(cur, ticket_id: str, trigger: str, actor: str, payload: dict | None = None) -> str:
@@ -270,22 +271,50 @@ def advance(cur, t: dict) -> int:
         if phase == "running":
             return 0                      # agent still working (off-thread); collect later
         if phase == "error":
+            from . import codex_live
+            if isinstance(result, codex_live.CodexError):
+                cur.execute(
+                    "select record_spend(%s, %s, %s::bigint, 0::numeric, %s::int)",
+                    (tid, attempt, getattr(result, "tokens", 0),
+                     max(0, round(getattr(result, "seconds", 0)))))
+                if cur.fetchone()["record_spend"]:
+                    transition(cur, tid, "budget_exhausted", "system:budget-guard",
+                               {"note": f"Codex failed after exhausting budget: {result}"})
+                    return 1
+            if codex_live.retryable(result):
+                if attempt < max_attempts:
+                    transition(cur, tid, "worker_failed_retry", "system:orchestrator",
+                               {"execution": {
+                                   "attempt": attempt + 1,
+                                   "feedback": _with_feedback(
+                                       execution, f"Codex transient failure: {result}"),
+                               }, "note": f"transient Codex failure; retrying: {result}"})
+                else:
+                    transition(cur, tid, "worker_failed_exhausted", "system:orchestrator",
+                               {"note": f"Codex failed after {attempt} attempts: {result}"})
+                return 1
             transition(cur, tid, "needs_human", f"agent:{execution.get('assignee', 'builder')}",
                        {"note": f"builder crashed: {result}"})
             return 1
         print(f"  [{tid}] builder: {result['note']}")
         cur.execute("select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int)",
-                    (tid, attempt, result["tokens"], result["usd"], 60))
+                    (tid, attempt, result["tokens"], result["usd"],
+                     max(0, round(result.get("seconds", 0)))))
         if cur.fetchone()["record_spend"]:  # budget guard says stop
             transition(cur, tid, "budget_exhausted", "system:budget-guard")
-        elif not result["diff_nonempty"]:
-            # Builder produced nothing under budget — usually it disputes the
-            # review. A concrete question for the human, not an infinite loop.
-            transition(cur, tid, "needs_human", f"agent:{execution['assignee']}",
-                       {"note": "builder made no change; likely disputes the review"})
         else:
+            run_meta = {k: result[k] for k in
+                        ("seconds", "queue_seconds", "token_usage", "model", "cli_version")
+                        if k in result}
             transition(cur, tid, "verification_requested",
-                       f"agent:{execution['assignee']}")
+                       f"agent:{execution['assignee']}",
+                       {"execution": {
+                           "actual_files": result.get("changed_files", []),
+                           "no_change": not result["diff_nonempty"],
+                           "last_run": run_meta,
+                       },
+                        "note": ("no diff; verifying that the requested outcome already exists"
+                                 if not result["diff_nonempty"] else "build complete")})
 
     elif state == "verifying":
         phase, result = _pump(t, "checks", BACKEND.run_checks)
@@ -319,7 +348,8 @@ def advance(cur, t: dict) -> int:
         if BACKEND.live:  # the reviewer is a real call — meter it against the budget too
             print(f"  [{tid}] reviewer: {rev['verdict']} (${rev['usd']:.2f})")
             cur.execute("select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int, 'reviewer')",
-                        (tid, attempt, rev["tokens"], rev["usd"], 0))
+                        (tid, attempt, rev["tokens"], rev["usd"],
+                         max(0, round(rev.get("seconds", 0)))))
             if cur.fetchone()["record_spend"]:
                 transition(cur, tid, "budget_exhausted", "system:budget-guard")
                 return 1
@@ -351,7 +381,7 @@ def advance(cur, t: dict) -> int:
     elif state == "merging":
         from . import sandbox as _sandbox
         try:
-            post_green = BACKEND.merge(t)
+            merge_result = BACKEND.merge(t)
         except _sandbox.MergeConflict as e:
             # a sibling merged first — the HARNESS merges main into the worktree
             # (agents edit files, they don't run git) and the builder resolves the
@@ -375,8 +405,22 @@ def advance(cur, t: dict) -> int:
             transition(cur, tid, "rebase_conflict", "ci:merge-queue",
                        {"execution": payload})
             return 1
+        if not merge_result["green"]:
+            failures = "\n".join(merge_result.get("failures") or [])[-3000:]
+            if attempt < max_attempts:
+                transition(cur, tid, "post_merge_checks_failed", "ci:merge-queue",
+                           {"execution": {
+                               "attempt": attempt + 1,
+                               "feedback": _with_feedback(
+                                   execution, "Post-merge checks failed after integration; "
+                                   "the merge was rolled back:\n" + failures),
+                           }, "note": "post-merge checks failed; merge rolled back"})
+            else:
+                transition(cur, tid, "post_merge_checks_exhausted", "ci:merge-queue",
+                           {"note": "post-merge checks failed; merge rolled back:\n" + failures})
+            return 1
         transition(cur, tid, "merge_completed", "ci:merge-queue",
-                   {"note": f"post-merge checks {'green' if post_green else 'RED'}"})
+                   {"note": "post-merge checks green"})
         BACKEND.cleanup(t)
         run_postmortem(cur, t)  # spawn postmortem agent → KB + learned lint rules
         if MARKET and BACKEND.live:

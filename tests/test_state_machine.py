@@ -49,7 +49,7 @@ class Legality(unittest.TestCase):
         # 14 single transitions + budget_exhausted from each of the 4 active states
         # + blocked handling (2) + escalated handling (2) - see design doc section 3 -
         # + sandbox_failed (queued -> blocked: prepare crashed, don't wedge the queue).
-        self.assertEqual(len(TRANSITIONS), 23)
+        self.assertEqual(len(TRANSITIONS), 27)
 
     def test_sandbox_failure_escapes_queued(self):
         res = apply(State.QUEUED, Trigger.SANDBOX_FAILED, Actor.SYSTEM, ALL_CLEAR)
@@ -104,11 +104,26 @@ class Guards(unittest.TestCase):
         with self.assertRaises(GuardFailed):
             apply(State.READY, Trigger.DISPATCHED, Actor.SYSTEM, ctx)
 
-    def test_guard_failure_names_the_missing_fact(self):
+    def test_no_diff_can_still_enter_verification(self):
         ctx = GuardContext.all_clear(diff_nonempty=False)
-        with self.assertRaises(GuardFailed) as caught:
-            apply(State.IN_PROGRESS, Trigger.VERIFICATION_REQUESTED, Actor.AGENT, ctx)
-        self.assertIn("diff_nonempty", str(caught.exception))
+        result = apply(State.IN_PROGRESS, Trigger.VERIFICATION_REQUESTED, Actor.AGENT, ctx)
+        self.assertEqual(result.new_state, State.VERIFYING)
+
+    def test_transient_worker_failure_has_bounded_retry(self):
+        retry = apply(State.IN_PROGRESS, Trigger.WORKER_FAILED_RETRY, Actor.SYSTEM,
+                      GuardContext.all_clear(attempts_left=True))
+        self.assertEqual(retry.new_state, State.IN_PROGRESS)
+        exhausted = apply(State.IN_PROGRESS, Trigger.WORKER_FAILED_EXHAUSTED, Actor.SYSTEM,
+                          GuardContext.all_clear(attempts_left=False))
+        self.assertEqual(exhausted.new_state, State.BLOCKED)
+
+    def test_red_post_merge_retries_or_blocks_but_never_finishes(self):
+        retry = apply(State.MERGING, Trigger.POST_MERGE_CHECKS_FAILED, Actor.CI,
+                      GuardContext.all_clear(attempts_left=True))
+        self.assertEqual(retry.new_state, State.IN_PROGRESS)
+        exhausted = apply(State.MERGING, Trigger.POST_MERGE_CHECKS_EXHAUSTED, Actor.CI,
+                          GuardContext.all_clear(attempts_left=False))
+        self.assertEqual(exhausted.new_state, State.BLOCKED)
 
 
 class BudgetGuard(unittest.TestCase):

@@ -17,15 +17,16 @@ from __future__ import annotations
 
 import os
 
-WIP_LIMIT = int(os.environ.get("AGENT_TRACKER_WIP", "3"))
+WIP_LIMIT = int(os.environ.get("AGENT_TRACKER_WIP", "2"))
 
 # States that occupy a worker slot and hold a file footprint.
 ACTIVE_STATES = ("queued", "in_progress", "verifying", "in_review", "approved", "merging")
 
 
 def footprint(ticket: dict) -> set[str]:
-    """The files a ticket is predicted to touch."""
-    return set((ticket.get("spec") or {}).get("files") or [])
+    """Predicted files plus explicitly shared integration entrypoints."""
+    spec = ticket.get("spec") or {}
+    return set(spec.get("files") or []) | set(spec.get("shared_files") or [])
 
 
 def may_dispatch(candidate: set[str],

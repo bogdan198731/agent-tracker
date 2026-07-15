@@ -54,6 +54,8 @@ if (-not (Quiet 'python -c "import psycopg"')) {
     Write-Host "  installing psycopg..."
     Quiet 'python -m pip install --quiet -r requirements.txt' | Out-Null
 }
+python scripts/bootstrap_fixtures.py
+if ($LASTEXITCODE -ne 0) { Write-Host "  fixture setup failed." -ForegroundColor Red; exit 1 }
 $probe = 'python -c "import psycopg,os; psycopg.connect(os.environ.get(''AGENT_TRACKER_DSN'',''postgresql://agent:agent@localhost:5433/tracker''), connect_timeout=2).close()"'
 $deadline = (Get-Date).AddSeconds(90)
 while (-not (Quiet $probe)) {
