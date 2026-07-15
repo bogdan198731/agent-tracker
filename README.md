@@ -1,0 +1,515 @@
+# agent-tracker — v1 skeleton
+
+> New here? **[DEMO.md](DEMO.md)** is the ten-minute guided tour: plan an epic
+> through the interview, watch a fleet build it concurrently, and handle an
+> escalation — with a $0 dry-run recipe for the live parts.
+
+Working skeleton of the agent-run issue tracker designed in
+[../agent-jira-design.md](../agent-jira-design.md) (section 6.1). The board is the
+orchestrator: statuses are executable events, tickets are prompts, and "done" is decided
+by deterministic rails, never claimed by agents.
+
+## Watch it live
+
+Double-click **`launch.bat`** (starts Docker if needed, waits for Postgres, migrates,
+starts the UI, opens the browser) — or by hand:
+
+```powershell
+docker compose up -d
+python -m ui.server            # http://localhost:8000
+```
+
+Open the page, click **Load demo** then **Run**, and watch seven tickets flow across the
+board in real time: a clean ship, a CI retry, a review bounce, a file conflict that
+serializes two tickets while a third runs in parallel, and an under-budgeted ticket that
+lands in the human queue with a one-click **resolve as human** button. Clicking the
+escalated ticket opens the **human gate**: edit the goal, files, difficulty, budget cap
+and attempts right in the detail modal, then **Save & re-queue** (the fleet takes another
+run at the fixed spec) or **Abandon** it for good. Every edit lands in the event log
+(`ticket.spec_edited`), and the same rule is enforced twice — the API refuses edits
+outside `draft`/`escalated`, and a DB trigger freezes spec/acceptance in every other
+state, so the UI can't drift from the invariant. The event feed,
+spend meter, and builder-reputation bars update as it runs. The dashboard is a pure
+projection of the same tables the orchestrator writes — exactly what the design means by
+"the board is the events." Live runs (real Claude workers) started from the CLI show up
+here too.
+
+Add your own work with the **New task** form (title, goal, files, an optional **target
+folder**, difficulty, an irreversible flag) — it POSTs to `/api/ticket`, which builds a
+lint-valid ticket in `draft`; the server rejects a task with no goal so it can't stall
+silently. `files` feeds the conflict-aware scheduler; `irreversible` forces a required
+human approval. The **target folder** is the git repo a *live* run generates code in
+(stored as `spec.repo`, validated to be a git repo) — per ticket, overriding the global
+`AGENT_TRACKER_REPO`; leave it blank to use the default. So two tickets can build in two
+different projects in the same fleet. A task with a target folder also gets a real test
+gate (`python -m unittest discover -q`) instead of the sim's trivially-passing `true`.
+
+The folder doesn't have to be a git repo. It's auto-detected: a **git repo** builds in an
+isolated worktree on a `tickets/<id>` branch and merges back (full isolation + history); a
+**plain folder** (or one that doesn't exist yet) is edited **in place** — no `.git`
+created, no branch, no merge — with the reviewer's diff computed from a before/after
+snapshot. Plain mode is "just local work"; the tradeoff is no isolation, so keep one live
+task per plain folder. Want isolation without touching git yourself? Tick **git init the
+folder** on the form and the server runs `git init` + an initial commit for you, so the
+folder builds in the isolated worktree flow.
+
+Each draft/ready card has a **build live** button: it POSTs `/api/build?id=…`, which drives
+*that one ticket* through the **live** backend (real agents) into its folder — auction,
+build, CI gate, review, merge — while the sim board keeps working for everything else. It
+asks for confirmation first because it spends real model budget, and it's guarded so it
+can't overlap a sim Run (one run at a time; the live backend is swapped in and always
+restored to sim afterward). With the marketplace toggle on it routes to whichever
+registered agent wins the auction; off, it uses the default Claude builder.
+
+Click any ticket card to open its **detail view** — the audit trail the system's built to
+produce: the full event timeline (every state change with its trigger and actor), spend
+per attempt against budget, the builder/diff/reviewer transcripts (collapsible), and any
+KB rules the postmortem learned from it. It reads the same `events` / `spend_ledger` tables
+plus the `runs/` transcripts, and auto-refreshes while open so you can watch a live build's
+timeline grow.
+
+Manage the fleet from the **Agents** panel: register a builder (id, model, and its
+marketplace bidding profile — optimism + per-difficulty cost) or remove one with the ×.
+Flip the header **marketplace** toggle on, and tickets route through the reputation-weighted
+auction (§8.1) instead of a single default builder — your registered agents bid, the
+cheapest-adjusted-for-track-record wins, and each agent's reputation bar updates live as it
+over- or under-delivers. (With the toggle on, ticket cost comes from the winning agent's
+profile rather than the demo's `sim.build_cost`, so the D-4 budget escalation only shows in
+the default, non-marketplace mode.)
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `schema.sql` | The real artifact: Postgres DDL. Tickets with contract/runtime zones, transition legality as data, `transition_ticket()` as the only door for state changes (transactional outbox included), `record_spend()` budget metering, `dispatchable` / `board` / `human_queue` views. |
+| `orchestrator/state_machine.py` | The transition table as pure Python, with guards, actor kinds, and side effects. Mirrors `allowed_transitions` in schema.sql; the DB re-checks legality, so a bug here can't corrupt the board. |
+| `orchestrator/orchestrator.py` | The v1 poll loop against Postgres. Sweeps the board each tick and advances any ticket whose next step is system/CI/sim-agent owned. |
+| `orchestrator/rails.py` | Deterministic rails: spec lint + simulated CI gate. |
+| `orchestrator/workers.py` | Simulated builder/reviewer, model routing by risk, and `spawn_real_builder()` — the stub showing exactly where the Claude Agent SDK call goes. |
+| `orchestrator/seed.py` | Three demo tickets (happy path / retry loops / budget-blowup escalation). |
+| `orchestrator/backends.py` | The pluggable seam: `SimBackend` (spec.sim hints, free) and `LiveBackend` (real Claude workers in a git worktree). The orchestrator loop is identical for both; `AGENT_TRACKER_LIVE=1` selects live. |
+| `orchestrator/sandbox.py` | All git plumbing for per-ticket worktree sandboxes on `toyrepo/` — shared by live.py and the live backend. |
+| `orchestrator/live.py` | **Standalone live mode**: one ticket end-to-end with a real Claude builder, no database (design step 2). Resets `toyrepo/` to `baseline` each run. |
+| `orchestrator/agents_live.py` | Claude builder/reviewer via `claude -p` (headless Claude Code CLI, uses your local login — no API key). |
+| `orchestrator/codex_live.py` | Codex builder/reviewer via `codex exec` (headless Codex CLI, uses your ChatGPT login — no API key). Model `codex` or `codex/<name>`; builder runs in Codex's `workspace-write` sandbox, reviewer `read-only`. |
+| `orchestrator/runners.py` | Provider-agnostic dispatch: `claude-*` models use the CLI; any other model uses an OpenAI-compatible `/chat/completions` agentic loop (OpenAI, OpenRouter, Groq, local Ollama). Stdlib only. |
+| `orchestrator/seed_live.py` | Seeds one live-shaped ticket (TCK-201, implement `clamp()`) for the DB-driven live backend. |
+| `orchestrator/dispatcher.py` | Conflict-aware, WIP-limited dispatch (design §8.5): a pure `may_dispatch()` predicate shared by the DB loop, the demo, and the tests. |
+| `orchestrator/postmortem.py` | The learning loop (design §8.4): pure `mine()` turns a shipped ticket into KB entries + learned spec-lint rules. |
+| `orchestrator/planner.py` | The planner agent (design §5): pure `plan()` decomposes an epic into linked child tickets (footprints + `blocked_by`) from one injectable LLM call. |
+| `orchestrator/pool.py` | Async execution pool: runs the slow build/review/CI steps off the tick thread so disjoint tickets build concurrently. Inline in sim (unchanged), a WIP-sized thread pool in live. |
+| `orchestrator/calibrate.py` | Agent calibration: one fixed benchmark build through the real dispatch path, graded, with `true_cost` derived from the measured spend. |
+| `orchestrator/context.py` | Per-project `CONTEXT.md`: decisions, module map, gotchas, known issues — regenerated from the tracker after merges/escalations and injected into builder prompts. |
+| `orchestrator/migrate.py` | Idempotent migrations (`lint_rules`, `spend_ledger.role` + 6-arg `record_spend`) for DBs created before a schema addition. |
+| `orchestrator/replay.py` | Workforce replay (design §8.6): replays a ticket corpus through the real state machine against two fleet configs and diffs the outcomes, with a rollout gate. |
+| `orchestrator/marketplace.py` | Marketplace dispatch (design §8.1): builders bid, the auctioneer awards by reputation-adjusted cost, reputation learns from actual-vs-bid. |
+| `orchestrator/seed_sched.py` / `seed_learn.py` / `seed_agents.py` / `seed_market.py` | Seeds proving §8.5, §8.4, and §8.1 in the DB. |
+| `scheduling_demo.py` / `learning_demo.py` / `replay_demo.py` / `marketplace_demo.py` | Zero-cost in-memory visualizations of §8.5, §8.4, §8.6, §8.1. |
+| `toyrepo/` | The repo live mode works on: tiny calc library with unimplemented functions and failing tests that tickets exist to make pass. |
+| `runs/` | Transcripts per ticket/attempt/role, written by live mode. |
+| `launch.bat` / `launch.ps1` | One-click launcher: Docker Desktop up if needed → Postgres → deps → migrations → UI server → browser. |
+| `ui/server.py` / `ui/index.html` | Real-time web dashboard (stdlib `http.server` + psycopg): a live projection of the board and event stream, with a New task form, a Plan-an-epic form (planner agent), an Agents admin panel (register/remove builders, marketplace toggle), a Cost analytics panel (role split, $/shipped per agent, spendiest tickets), and controls to seed/run/reset a sim and resolve escalations (edit-and-requeue or abandon via the human gate in the detail modal). |
+| `demo.py` | Zero-dependency in-memory walkthrough of all three lifecycle scenarios. |
+| `tests/` | Comprehensive unit coverage for the state machine, planner, run guard, dispatcher, postmortem, replay, context, marketplace, runners, calibration, Codex lane, pool, and sandbox. |
+
+## Quickstart (no infrastructure needed)
+
+```powershell
+python -m pip install -r requirements.txt
+python demo.py                        # narrated lifecycle: happy path, retries, escalation
+python -m unittest discover -v       # complete unit suite
+```
+
+The demo also shows the rails refusing things: a builder trying to declare its own
+checks green (wrong identity), and an irreversible ticket being approved without human
+sign-off (guard failure).
+
+## Building beyond the toy repo (e.g. a landing page)
+
+The agent builds in whatever git repo `AGENT_TRACKER_REPO` points at (default: the calc
+`toyrepo/`), and "done" is whatever the ticket's acceptance commands check. So a real
+landing page is just a different repo + a different acceptance spec — no engine change.
+[webproject/](webproject/) is a worked example: `test_landing.py` is a stdlib HTML parser
+that asserts what a correct page needs (doctype, one hero `<h1>`, a CTA, ≥3 feature
+headings, a linked non-stub `style.css`, a footer, …). That test file *is* the gate.
+
+```powershell
+$env:AGENT_TRACKER_REPO = "D:\BrainStorming\agent-tracker\webproject"
+python -m orchestrator.seed_web
+$env:AGENT_TRACKER_LIVE = "1"
+python -m orchestrator.orchestrator          # a real Claude agent builds index.html + style.css
+python -m http.server 8090 --directory webproject   # then open http://localhost:8090
+```
+
+Verified: a real builder produced `index.html` + `style.css`, all 13 acceptance checks
+passed, an Opus reviewer approved the diff, and it merged — a rendering, styled marketing
+page for Agent Tracker itself, first attempt, ~$0.22. The lesson: the harness's value
+(isolation, a real gate, cross-model review, merge, audit trail) applies to any work
+whose "correct" you can express as a checkable acceptance — the agent does the building.
+
+## Other agents (OpenAI, free tiers, local Ollama)
+
+The builder/reviewer are the only provider-specific seam ([runners.py](orchestrator/runners.py)):
+everything downstream — the state machine, CI gate, merge queue, budget guard, marketplace —
+is provider-neutral. A registered agent's model string picks the runner: `claude-*` uses the
+Claude Code CLI; `codex` (or `codex/<model>`) uses the **Codex CLI** headlessly — billed to
+the machine's ChatGPT login, no API key, with Codex's own sandbox scoping the builder to the
+worktree (note: OpenAI's codex *API* models are Responses-API-only, so the CLI is the way to
+get actual codex models here); anything else uses one OpenAI-compatible agentic loop that covers OpenAI,
+OpenRouter, Groq, and a local Ollama server — you only change the endpoint:
+
+```powershell
+$env:AGENT_TRACKER_OPENAI_BASE = "https://api.openai.com/v1"   # or OpenRouter/Groq, or
+#                                "http://localhost:11434/v1"    # local Ollama (free)
+$env:AGENT_TRACKER_OPENAI_KEY  = "sk-..."                       # unset for local Ollama
+```
+Better, set the endpoint **per agent** in the UI **Agents** panel (base URL field) so
+different providers compete in the *same* auction — a `gpt-4o` agent against a local
+`ollama/qwen2.5-coder` against Claude. The base URL is stored on the agent; the **API key
+is not** — it's read from `AGENT_TRACKER_KEY_<AGENT_ID>` (the panel tells you the exact var
+when you register), keeping secrets out of the database per the design's secrets-broker
+principle. Turn on **marketplace** and each agent bids; cost comes from the endpoint's
+`usage` (a local endpoint is free), so the budget guard and reputation work unchanged.
+
+Verified credential-free: `python demo_openai_live.py` runs a **non-Claude** agent through
+the whole system against a local mock endpoint (`tests/mock_openai.py`) — it won the auction,
+drove the OpenAI function-calling loop (write file → run tests → done), passed the CI gate,
+was approved by the reviewer, and merged into [openai_demo_repo/](openai_demo_repo/). The
+runner itself is covered by `tests/test_runners.py`. Swap the base URL + key + model for a
+real endpoint and nothing else changes.
+
+## Live mode (real agent, real merge)
+
+Requires the `claude` CLI on PATH (it's the engine of your Claude Code install; calls
+are billed to that login). Each run resets `toyrepo/` to its `baseline` tag, so the
+ticket is reproducible.
+
+```powershell
+python -m orchestrator.live
+```
+
+TCK-101 asks the builder to implement `calc.percent_change`. The run drives the real
+lifecycle: worktree sandbox on branch `tickets/tck-101` → Claude builder edits it
+(tools restricted to read/edit + `python -m unittest`) → harness commits → acceptance
+commands run as the CI gate → reviewer agent cross-examines the diff (read-only tools)
+→ `--no-ff` merge into main → post-merge checks. Transcripts land in `runs/tck-101/`;
+cost is tracked against the ticket's `cost_usd_cap` and blows the budget-guard fuse if
+exceeded. A verified run completed in 1 attempt for $0.09.
+
+Field note: with a naive "adversarial reviewer" prompt, the reviewer requested changes
+twice on a correct 20-line diff, the builder refused to churn (no diff), and the ticket
+correctly escalated to a human — nitpick-inflation, exactly the failure mode section
+8.3 of the design doc predicts. Scoring the reviewer on *confirmed catches only* (see
+the prompt in `agents_live.py`) fixed it: findings noted, noise ignored, approve.
+
+## Live mode from the database (both rails joined)
+
+The Postgres orchestrator can drive the *same* real workers, tickets flowing off the
+board instead of hardcoded. This is the full picture: a ticket is a database row, and a
+real Claude agent takes it to merged code.
+
+```powershell
+docker compose up -d
+python -m orchestrator.seed_live                       # TCK-201: implement clamp()
+$env:AGENT_TRACKER_LIVE = "1"
+python -m orchestrator.orchestrator                    # spawns a real builder + reviewer
+```
+
+The loop is byte-for-byte the same as simulation — only `backends.select()` differs. On
+each tick the live backend cuts a worktree, runs a Claude builder in it, commits, runs
+the acceptance commands as the CI gate, spawns the reviewer on the diff, and merges into
+`toyrepo/` main. Feedback from a failed check or a review rejection is written into the
+ticket's `execution.feedback` in the DB, so the next tick's builder — which reloads the
+ticket fresh — sees it. Verified run: TCK-201 draft→done in one attempt, `$0.058`
+recorded in `spend_ledger`, worktree auto-removed, tests green on merged main.
+
+Note on metering: `total_cost_usd` from the CLI is accurate and cumulative (the binding
+budget dimension); the token count is the final turn's only, so it undercounts — fine
+for v1 since the USD cap is what the budget guard enforces. Both the builder **and** the
+reviewer are metered into `spend_ledger` and count against the ticket's budget (the
+reviewer is often the larger share — an Opus review can cost several times a Sonnet
+build), so the cap reflects the ticket's true cost.
+
+Two live paths, one difference: `live.py` is a standalone reproducible demo that resets
+`toyrepo/` to `baseline` — don't run it after building up DB-mode history on main, or it
+will reset main. The DB live backend accumulates on main (that's the real merge trail).
+
+## Full version (Postgres)
+
+Requires Docker Desktop running and `python -m pip install -r requirements.txt`.
+
+```powershell
+docker compose up -d                  # Postgres on :5433, schema.sql auto-applied on first boot
+python -m orchestrator.seed           # TCK-1..3
+python -m orchestrator.orchestrator   # runs until the board is quiescent
+```
+
+TCK-1 and TCK-2 land in `done` on their own. TCK-3 burns its token budget, gets
+auto-triaged, and parks in `escalated` — the orchestrator prints the exact SQL for the
+human move. Play the human:
+
+```sql
+-- connect: docker compose exec db psql -U agent -d tracker
+
+update tickets set budget = budget || '{"tokens": 50000000, "cost_usd_cap": 500}' where id = 'TCK-3';
+select transition_ticket('TCK-3', 'human_resolved', 'human:bogdan');
+
+-- later, when the reviewer approves but the ticket is irreversible:
+insert into events (ticket_id, kind, actor) values ('TCK-3', 'human.signoff', 'human:bogdan');
+```
+
+Re-run the orchestrator and TCK-3 completes. Try to cheat and the schema stops you:
+
+```sql
+update tickets set state = 'done' where id = 'TCK-3';
+-- ERROR: ticket state changes only via transition_ticket()
+
+select transition_ticket('TCK-3', 'checks_passed', 'agent:builder-1');
+-- ERROR: checks_passed may only be requested by ci, not agent:builder-1
+```
+
+## The planner agent (epics decompose themselves)
+
+You don't have to write every ticket. State an *epic* — "build a calculator library
+with a CLI" — and the planner agent decomposes it into a small set of buildable tickets
+with predicted file footprints and dependency links. The epic is stored as a `done`
+planning record (excluded from the build loop); its children flow through the fleet, and
+the conflict-aware dispatcher parallelizes the independent ones and serializes the
+dependents via `blocked_by`.
+
+Use the **Plan an epic** panel in the UI, or `POST /api/epic {goal, repo?, git_init?,
+max_tickets?, answers?}`. The decomposition is one LLM call (`runners.run_planner` —
+Claude CLI for `claude-*`, else any OpenAI-compatible endpoint via
+`AGENT_TRACKER_PLANNER_MODEL`); the insertion/validation is a pure function
+(`orchestrator/planner.py`), so it's tested without a model.
+
+Planning starts with an **interview**: clicking *Decompose & plan* first asks the planner
+what the epic leaves undecided (`POST /api/epic/questions`) — language/runtime, whether a
+database is needed and which one, architecture, scope. The questions appear in the panel
+with a suggested default prefilled per question and a one-line note on what each answer
+decides; keep the suggestions or edit them, then *Plan with these decisions*. Answers are
+passed to the decomposition as **binding decisions**, stored on the epic
+(`spec.decisions`), and shown in the epic's dependency-graph modal. A specific-enough
+epic gets zero questions and plans immediately; editing the goal clears stale questions.
+
+```powershell
+python -m unittest tests.test_planner -v                 # 12 tests, no model, zero cost
+```
+
+Verified end-to-end against a credential-free mock endpoint: an epic ("calculator with a
+CLI") planned into three children — two independent modules and a CLI blocked on both.
+Under the SIM fleet the two modules ran in parallel (both `in_progress` in the same tick),
+the epic never entered the build loop, and the CLI left `ready` only *after* both
+dependencies reached `done` — dependency ordering enforced by the `dispatchable` view, not
+by hand.
+
+Clicking an epic card opens its **dependency graph** — an SVG DAG laid out by
+longest-path layering: independent tickets stack in the left column, dependents sit one
+column right of their deepest dependency, arrows point from a dependency to the ticket it
+unblocks. Nodes are colored by live state (the modal polls, so during a run you watch the
+wave move left to right: deps turn green, then the blocked ticket lights up); each node
+click opens the full ticket detail.
+
+### One click builds the whole epic
+
+Each epic gets a card above the board with live progress (n/total done) and a **build epic
+live** button: one click reserves every unfinished child and a fleet loop
+(`POST /api/epic/build`) drives them all through the live backend — independent children
+building *concurrently* in the execution pool, dependent ones waiting in `ready` until
+their deps merge. This is the product loop end-to-end: state a goal, a planner writes the
+tickets, a fleet ships them.
+
+Verified credential-free (mock agents, git repo, $0): one `start_epic_build()` call took
+all three children to `done` in 12s. The endpoint recorded **2 simultaneous builder
+requests** (the modules were literally being built at once), the CLI queued only after
+both deps' merges, and the merged `main` passes the full acceptance suite — the git log
+even shows one module's build commit landing between the other's build and merge.
+
+## Conflict-aware scheduling (parallelism without merge storms)
+
+The dispatcher runs tickets in parallel but holds any ticket whose predicted file
+footprint (`spec.files`) overlaps one already in flight — disjoint work parallelizes,
+overlapping work serializes. A WIP limit (`AGENT_TRACKER_WIP`, default 3) caps the pool.
+
+```powershell
+python scheduling_demo.py                              # in-memory Gantt, zero cost
+python -m orchestrator.seed_sched                      # SCHED-A/B share core.py
+$env:AGENT_TRACKER_WIP = "3"
+python -m orchestrator.orchestrator                    # sim backend
+```
+
+Verified in the DB loop: with the WIP limit set high enough not to bind, SCHED-A and the
+disjoint SCHED-C ran interleaved, while SCHED-B was held (`conflicts with SCHED-A on
+core.py`) and dispatched only after SCHED-A reached `done` — provable in `transitions_log`
+(A's `merge_completed` precedes B's `dispatched`). The predicate is one pure function in
+`dispatcher.py`, so the demo, the tests, and the real loop can never disagree about the
+schedule.
+
+## Concurrent live builds (the tick loop no longer blocks)
+
+The dispatcher decides *what* can run in parallel; the execution pool ([pool.py](orchestrator/pool.py))
+lets it actually happen. The slow, DB-free steps — build, review, CI — run in background
+workers instead of inline, so a tick can kick off several builds, collect finished ones,
+and move on without blocking on any single agent. The tick thread stays the only writer
+of ticket state: a worker just produces the effect and hands the result back, and the next
+tick applies the transition through `transition_ticket()` exactly as before. In simulation
+the executor is *inline* (steps finish in the same tick — runs are byte-for-byte unchanged);
+in live it is a thread pool sized to the WIP limit, and disjoint tickets build at once.
+
+The UI reflects this: several **build live** buttons can run concurrently (they share one
+live pool), and **build epic live** runs a whole plan's children through it at once; a
+simulated **Run** stays exclusive, since sim and live share the backend.
+
+Live builds are also *watchable*: the OpenAI-compatible runner streams a play-by-play log
+(`attempt-<n>-builder-log.md` — every tool call, result, and the final message) as it
+works, and the ticket detail modal tails it while the build runs (cards pulse, the log
+auto-scrolls). Verified credential-free: the log grew across five samples mid-build and
+the detail API served it in flight. (Claude CLI runs don't stream — output is captured
+at exit.)
+
+```powershell
+python -m unittest tests.test_pool tests.test_server_runs   # 10 tests, no agents, $0
+```
+
+Verified against the DB with a deliberately slow (still simulated) build step: three
+disjoint tickets took **1.70s** through the old inline path (the three builds sum) and
+**0.73s** through the thread pool (they overlap) — ~2 builds' worth of wall-clock saved,
+all three reaching `done`. Fixed loop overhead is equal in both and cancels in the diff,
+so the saving *is* the concurrency. Simulated runs are unaffected: the demo board still
+ends 6 `done` + 1 `escalated`.
+
+## CONTEXT.md — the fleet's memory of each project
+
+Every project folder the fleet builds gets a `CONTEXT.md` at its root: the epic goal,
+the **binding decisions from the planning interview**, a module map (which ticket built
+which file and why), the gotchas the postmortem agent mined, **open known issues**, and
+the build history. It is regenerated *from the tracker* (the DB stays the source of
+truth) at planning time and after every merge or escalation — in git mode it's committed
+on main, so every worktree inherits it.
+
+Builders read it before touching code: the file is injected into the builder prompt
+(truncated to ~3.5k chars), so an agent sent to fix a bug starts with the project's
+architecture, decisions and known issues instead of a cold folder — and agents are told
+never to edit it by hand (the fleet overwrites it).
+
+```powershell
+python -m unittest tests.test_context -v     # 8 tests, no model, $0
+```
+
+Verified credential-free end-to-end: planning seeded the file with the interview's
+decisions (git-committed); after a one-click epic build it carried the full module map +
+history; a follow-up bug ticket's builder prompt contained the decisions and module map;
+and an escalated ticket appeared under *Known issues* for the next agent to see.
+
+## The learning loop (the fleet gets stricter over time)
+
+When a ticket ships, a postmortem mines it into KB entries (cited back to the ticket,
+with a TTL) and *learned spec-lint rules*. A rule fires when a future ticket's file
+footprint overlaps and the required KB entry isn't linked — so context won by one ticket
+is carried forward, not relearned.
+
+```powershell
+python learning_demo.py                                # in-memory, zero cost
+python -m orchestrator.migrate                         # adds lint_rules to an existing DB
+python -m orchestrator.seed_learn sec1                 # a security ticket
+python -m orchestrator.orchestrator                    # ships SEC-1 → learns rule-sec-1
+python -m orchestrator.seed_learn sec2                 # touches auth.py, forgets the link
+python -m orchestrator.orchestrator                    # SEC-2 HELD in draft by the learned rule
+```
+
+Verified in the DB: SEC-1 shipped and its postmortem wrote `kb://sec-1` + a rule
+("tickets touching auth.py must link kb://sec-1"). SEC-2, touching `auth.py` without that
+link, was held in draft — `spec lint FAILED: kb://sec-1 must be linked (learned from
+SEC-1)` — and only shipped after its `spec.context` linked the entry. `mine()` is the
+deterministic v1 of a postmortem agent; a real one would read the transcripts in `runs/`,
+but the shape it returns (and all the persistence/enforcement wiring) stays identical.
+
+## Workforce replay (CI for the fleet itself)
+
+Before rolling out a prompt / model / reviewer change, replay a corpus of tickets
+against the candidate config and diff the outcomes versus baseline. Because replay
+drives the *real* `state_machine.apply()`, the transitions it exercises are the ones
+production enforces.
+
+```powershell
+python replay_demo.py
+```
+
+The demo's candidate improves the builder (medium tickets ship in one attempt instead
+of two) but tightens the reviewer (hard tickets get rejected until they run out of
+attempts and escalate). The report surfaces the trap: total cost *drops* ($0.60 →
+$0.58), yet the gate blocks the rollout because pass rate fell 100% → 67% — the cheaper
+total is an artifact of tickets escalating instead of shipping. The rollout gate refuses
+any config that escalates a ticket the baseline shipped or lowers the pass rate.
+
+## Marketplace dispatch (builders bid; calibration is reputation)
+
+Instead of assigning tickets top-down, publish a ready ticket and let builders bid. The
+auctioneer awards the lowest *reputation-adjusted* cost — an agent that habitually
+underbids gets its quotes inflated by its record — and updates the winner's reputation
+from actual-vs-bid after the ticket ships.
+
+The human can also **pin a specific agent to a ticket**: open any `draft` (or
+`escalated`) ticket — epic children start in draft — and pick the agent in the gate
+form's *agent* select. The pin is stored in the human-owned spec zone (`spec.agent`,
+audited like any spec edit), shows as a `→ agent` badge on the card, and **outranks the
+marketplace auction and the default dispatch** at ready→queued. An unpinned select
+("auto") restores normal dispatch; a pin naming a deleted agent falls back gracefully
+instead of wedging.
+
+New agents don't have to be trusted on paperwork either: the **cal** button next to each
+agent runs one small fixed benchmark build (implement `clamp()` against a failing test)
+through the *exact* dispatch path a real ticket takes — same runner, per-agent endpoint
+and key resolution — grades it, and seeds the agent's `true_cost` from the **measured**
+spend (medium/hard scaled 2.5×/6×, floored at $0.01 so a free local agent still bids).
+A failed benchmark is flagged with ✗ and leaves the hand-entered profile untouched;
+optimism resets to 1.0 on success because a measurement isn't a promise. Calibrating a
+real endpoint spends a little of its budget (confirm dialog); the run's play-by-play
+lands in `runs/cal-<agent>/` like any build. Verified credential-free: a mock agent
+registered with an absurd $9.99 profile was re-seeded to the measured $0.01/$0.025/$0.06.
+
+The **Cost analytics** panel shows the actuals behind those reputations, straight from
+`spend_ledger`: total spend and **$ per shipped ticket**, the builder-vs-reviewer split
+(every ledger row now carries a `role` — existing DBs: `python -m orchestrator.migrate`),
+per-agent spend with shipped/worked counts, and the five spendiest tickets (an escalated
+budget blowup glows orange at the top). Click a ticket row to open its detail.
+
+```powershell
+python marketplace_demo.py                              # in-memory, zero cost
+python -m orchestrator.seed_agents                      # ace / gambler / plodder
+python -m orchestrator.seed_market
+$env:AGENT_TRACKER_MARKET = "1"; $env:AGENT_TRACKER_WIP = "1"
+python -m orchestrator.orchestrator
+```
+
+Verified in the DB: the `gambler` (bids 30% of its real cost) won the first medium
+ticket on a $0.06 bid, overran to $0.20, and its reputation jumped to 2.167. Every
+auction after that discounted its bids and routed to `ace` — one lesson, persisted in
+`agents.reputation`, and the fleet stopped overpaying. The in-memory demo runs the same
+logic over a longer stream: calibrated dispatch spends ~27% less than cheapest-bid for
+the same tickets shipped.
+
+## Where the invariants live
+
+- **Agents propose, rails decide** — `allowed_transitions.actor` + the `tickets_guard`
+  trigger: only `transition_ticket()` may change `state` or the `execution` zone, and
+  only CI identities can fire `checks_passed` / `merge_completed`.
+- **Board and event log can never disagree** — the state update, transition log, and
+  outbox event are one transaction inside `transition_ticket()`.
+- **The ticket is the prompt** — `workers.render_prompt()` builds the builder's entire
+  world from spec + acceptance + review notes; nothing else goes in.
+- **Budgets are hard stops** — `record_spend()` returns true when any cap is blown; the
+  orchestrator fires `budget_exhausted`, and every active state has that exit.
+- **Irreversible needs a human** — a CHECK constraint rejects risky tickets without a
+  required `human_approval` acceptance item, and the approval guard reads a
+  `human.signoff` event (humans can't write the system-owned execution zone either).
+
+## Graduating from simulation
+
+1. Replace `workers.build()` with `spawn_real_builder()` (Claude Agent SDK, per-ticket
+   git worktree as `cwd` — sketch is in the docstring).
+2. Replace `rails.run_checks()` with a webhook receiver for GitHub Actions; CI calls
+   `transition_ticket()` with its own `ci:*` service identity.
+3. Replace the reviewer sim with a second SDK agent on a different model.
+4. Add the outbox relay (poll `events where published_at is null`) when something needs
+   to subscribe — the UI, a digest bot, the KB pipeline.

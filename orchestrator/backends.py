@@ -1,0 +1,87 @@
+"""Execution backends: the same state machine, two ways to do the real work.
+
+The orchestrator loop is identical for both; only the effect-producing steps
+(build, CI, review, merge) differ. SimBackend uses spec.sim.* hints and costs
+nothing; LiveBackend spawns real Claude workers in a git worktree and runs the
+acceptance commands as the CI gate. Select with AGENT_TRACKER_LIVE=1.
+
+Every method takes the ticket dict freshly loaded from the DB, so backends hold
+no per-ticket state — the worktree (on disk) and the execution zone (in the DB)
+carry everything across ticks.
+"""
+
+from __future__ import annotations
+
+from . import agents_live, rails, runners, sandbox, workers  # noqa: F401 (agents_live kept for compat)
+
+
+class SimBackend:
+    live = False
+
+    def dispatch_routing(self, ticket: dict) -> dict:
+        return workers.choose_builder(ticket)
+
+    def prepare_sandbox(self, ticket: dict) -> None:
+        pass  # no filesystem side effects in simulation
+
+    def build(self, ticket: dict) -> dict:
+        r = workers.build(ticket)
+        return {"tokens": r["tokens"], "usd": r["usd"],
+                "diff_nonempty": r["outcome"] != "budget_blowup",
+                "note": r["outcome"]}
+
+    def run_checks(self, ticket: dict) -> tuple[bool, list[str]]:
+        return rails.run_checks(ticket), []
+
+    def review(self, ticket: dict) -> dict:
+        return {"verdict": workers.review(ticket), "notes": "", "usd": 0.0, "tokens": 0}
+
+    def merge(self, ticket: dict) -> bool:
+        return True
+
+    def cleanup(self, ticket: dict) -> None:
+        pass
+
+
+class LiveBackend:
+    live = True
+
+    def dispatch_routing(self, ticket: dict) -> dict:
+        return workers.choose_builder(ticket)
+
+    def prepare_sandbox(self, ticket: dict) -> None:
+        sandbox.prepare(ticket)
+
+    def build(self, ticket: dict) -> dict:
+        attempt = ticket["execution"].get("attempt", 1)
+        wt = sandbox.workdir(ticket)
+        res = runners.run_builder(ticket, str(wt))  # claude CLI or OpenAI-compatible
+        sandbox.save_transcript(ticket["id"], attempt, "builder", res["text"])
+        diff_nonempty = sandbox.commit(ticket, attempt)
+        return {"tokens": res["tokens"], "usd": res["usd"],
+                "diff_nonempty": diff_nonempty,
+                "note": f"{res['turns']} turns, ${res['usd']:.2f}",
+                "text": res["text"]}
+
+    def run_checks(self, ticket: dict) -> tuple[bool, list[str]]:
+        return sandbox.run_acceptance(ticket)
+
+    def review(self, ticket: dict) -> dict:
+        wt = sandbox.workdir(ticket)
+        attempt = ticket["execution"].get("attempt", 1)
+        d = sandbox.review_diff(ticket)
+        sandbox.save_transcript(ticket["id"], attempt, "diff", d)  # persist for the detail view
+        rev = runners.run_reviewer(ticket, str(wt), d)
+        sandbox.save_transcript(ticket["id"], attempt, "reviewer", rev["notes"])
+        return {"verdict": rev["verdict"], "notes": rev["notes"],
+                "usd": rev["usd"], "tokens": rev["tokens"]}
+
+    def merge(self, ticket: dict) -> bool:
+        return sandbox.integrate(ticket)
+
+    def cleanup(self, ticket: dict) -> None:
+        sandbox.teardown(ticket)
+
+
+def select(live: bool):
+    return LiveBackend() if live else SimBackend()

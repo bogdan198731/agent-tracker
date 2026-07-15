@@ -1,0 +1,146 @@
+"""The planner agent (design doc section 5).
+
+Instead of a human writing every ticket, you state an epic ("build a calculator
+library with a CLI") and the planner decomposes it into a small set of buildable
+tickets with predicted file footprints and dependency links. The conflict-aware
+dispatcher then parallelizes the independent ones and serializes the dependent
+ones — the epic flows through the fleet on its own.
+
+The decomposition itself is an LLM call (`propose_fn`), kept injectable so the
+insertion/validation harness is testable without a model. `sim_propose` is a
+deterministic stand-in; `runners.run_planner` is the real agent.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+DIFFICULTIES = {"easy", "medium", "hard"}
+
+
+def _norm(s: str) -> str:
+    return (s or "").strip().lower()
+
+
+def interview_prompt(goal: str, max_questions: int = 5) -> str:
+    """Stage one: before planning, ask the human the questions whose answers would
+    most change the plan (architecture, language, storage, integrations, scope)."""
+    return (
+        "You are the planner in an agent-run issue tracker. Before decomposing the "
+        "epic below into tickets, ask the human the clarifying questions whose answers "
+        "would most change the plan — architecture, language/runtime, storage and "
+        "which database if any, integrations, scope boundaries.\n\n"
+        f"## Epic\n{goal}\n\n"
+        f"Return ONLY a JSON array (no prose, no markdown) of at most {max_questions} "
+        'questions, ordered by how much the answer changes the plan. Each element: '
+        '{"q": the question in one sentence, "why": what the answer decides, '
+        '"suggest": a sensible default answer}. Only ask what the epic text leaves '
+        "genuinely undecided; if it is already specific enough, return []."
+    )
+
+
+def parse_questions(text: str) -> list[dict]:
+    """The interview's JSON array — empty is legitimate (the epic was specific)."""
+    m = re.search(r"\[.*\]", text, re.S)
+    if not m:
+        raise ValueError("planner did not return a JSON array of questions")
+    qs = json.loads(m.group(0))
+    if not isinstance(qs, list):
+        raise ValueError("planner returned a non-list for questions")
+    return [{"q": q["q"].strip(), "why": (q.get("why") or "").strip(),
+             "suggest": (q.get("suggest") or "").strip()}
+            for q in qs if isinstance(q, dict) and (q.get("q") or "").strip()]
+
+
+def interview(goal: str, propose_fn, max_questions: int = 5) -> list[dict]:
+    return parse_questions(propose_fn(interview_prompt(goal, max_questions)))
+
+
+def decomposition_prompt(goal: str, repo: str | None = None, max_tickets: int = 6,
+                         answers: list[dict] | None = None) -> str:
+    decided = "\n".join(f"- {a['q']}\n  answer: {a['a']}"
+                        for a in (answers or []) if (a.get("a") or "").strip())
+    return (
+        "You are the planner in an agent-run issue tracker. Decompose the epic below "
+        "into a small set of independent, buildable tickets that AI agents will "
+        "implement — in parallel where possible.\n\n"
+        f"## Epic\n{goal}\n"
+        + (f"\n## Target repo\n{repo}\n" if repo else "")
+        + (f"\n## Decisions (binding — the human answered these)\n{decided}\n" if decided else "")
+        + f"\nReturn ONLY a JSON array (no prose, no markdown) of at most {max_tickets} "
+        'tickets. Each element is an object: {"title": short label, "goal": one '
+        'outcome-oriented sentence a test could check, "files": [file paths this '
+        'ticket will create or edit], "difficulty": "easy"|"medium"|"hard", '
+        '"blocked_by": [titles of tickets that must finish first]}. Give each ticket a '
+        "distinct file footprint so they can run in parallel; use blocked_by only for "
+        "real dependencies (e.g. a CLI that imports modules built by other tickets)."
+    )
+
+
+def parse_plan(text: str) -> list[dict]:
+    """Pull the JSON array of tickets out of the model's reply, tolerant of fences."""
+    m = re.search(r"\[.*\]", text, re.S)
+    if not m:
+        raise ValueError("planner did not return a JSON array")
+    plan = json.loads(m.group(0))
+    if not isinstance(plan, list) or not plan:
+        raise ValueError("planner returned an empty or non-list plan")
+    return plan
+
+
+def build_tickets(epic_id: str, proposed: list[dict], repo: str | None = None) -> list[dict]:
+    """Turn proposed tickets into insertable rows: stable ids, resolved dependency
+    links (title -> id), footprints, a real-or-trivial acceptance gate."""
+    ids = {_norm(p.get("title")): f"{epic_id}-{i}" for i, p in enumerate(proposed, 1)}
+    check = "python -m unittest discover -q" if repo else "true"
+    out = []
+    for i, p in enumerate(proposed, 1):
+        if not (p.get("goal") or "").strip():
+            raise ValueError(f"planned ticket '{p.get('title', '?')}' has no goal")
+        tid = f"{epic_id}-{i}"
+        spec = {"goal": p["goal"].strip(),
+                "difficulty": p.get("difficulty") if p.get("difficulty") in DIFFICULTIES else "medium",
+                "files": [f for f in (p.get("files") or []) if f]}
+        if repo:
+            spec["repo"] = repo
+        blocked = [ids[_norm(b)] for b in (p.get("blocked_by") or [])
+                   if _norm(b) in ids and ids[_norm(b)] != tid]
+        out.append({
+            "id": tid, "title": (p.get("title") or tid).strip(), "parent_id": epic_id,
+            "spec": spec, "blocked_by": blocked,
+            "acceptance": [{"kind": "command", "run": check, "expect": "exit 0"},
+                           {"kind": "review", "approver": "agent:reviewer"}],
+        })
+    return out
+
+
+def plan(epic_id: str, goal: str, propose_fn, repo: str | None = None,
+         max_tickets: int = 6, answers: list[dict] | None = None) -> list[dict]:
+    """Ask the model to decompose the epic (honoring any interview answers), then
+    validate + link the tickets."""
+    text = propose_fn(decomposition_prompt(goal, repo, max_tickets, answers))
+    return build_tickets(epic_id, parse_plan(text), repo)
+
+
+def sim_interview(_prompt: str) -> str:
+    """Deterministic stand-in for the interview call."""
+    return json.dumps([
+        {"q": "What language should the implementation use?",
+         "why": "decides the toolchain and test runner", "suggest": "Python 3, stdlib only"},
+        {"q": "Does it need persistent storage?",
+         "why": "adds a storage ticket and a schema decision", "suggest": "no database, in-memory"},
+    ])
+
+
+def sim_propose(_prompt: str) -> str:
+    """Deterministic stand-in for a model — a fixed 3-ticket plan with one dependency.
+    Independent modules run in parallel; the CLI is blocked_by both."""
+    return json.dumps([
+        {"title": "add module", "goal": "implement add(a, b) in addmod.py",
+         "files": ["addmod.py"], "difficulty": "easy", "blocked_by": []},
+        {"title": "sub module", "goal": "implement sub(a, b) in submod.py",
+         "files": ["submod.py"], "difficulty": "easy", "blocked_by": []},
+        {"title": "cli", "goal": "cli.py imports add and sub and dispatches on argv",
+         "files": ["cli.py"], "difficulty": "medium", "blocked_by": ["add module", "sub module"]},
+    ])

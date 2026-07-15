@@ -1,0 +1,99 @@
+"""Worker agents: simulated builders/reviewers, plus the real-SDK stub.
+
+Simulation is driven by hints in the ticket itself (spec.sim.*) so scenarios
+live with their data — the orchestrator stays generic.
+"""
+
+from __future__ import annotations
+
+MODEL_BY_RISK = {  # section 8.2 of the design doc: route cheap, escalate on risk
+    "low": "claude-haiku-4-5-20251001",
+    "medium": "claude-sonnet-5",
+    "high": "claude-opus-4-8",
+}
+
+
+def choose_builder(ticket: dict) -> dict:
+    """Dispatcher's routing decision — becomes the execution zone payload."""
+    risk = ticket["risk"].get("level", "low")
+    return {
+        "assignee": "builder-1",
+        "model": MODEL_BY_RISK.get(risk, "claude-sonnet-5"),
+        "branch": f"tickets/{ticket['id'].lower()}",
+        "sandbox": f"worktree://{ticket['id'].lower()}",
+    }
+
+
+def build(ticket: dict) -> dict:
+    """Simulated builder run. Returns what the orchestrator needs to know.
+
+    spec.sim.budget_blowup = true makes the first attempt burn the whole
+    token budget without producing a diff (the looping-agent failure mode).
+    """
+    sim = ticket["spec"].get("sim", {})
+    attempt = ticket["execution"].get("attempt", 1)
+    if sim.get("budget_blowup") and attempt == 1:
+        return {"outcome": "budget_blowup", "tokens": 10_000_000, "usd": 99.0}
+    # Under marketplace dispatch the auction records the winner's real cost so the
+    # budget meter reflects who actually did the work; otherwise honor a per-ticket
+    # sim.build_cost hint, else a flat sim cost.
+    default_cost = sim.get("build_cost", 2.5)
+    usd = ticket["execution"].get("sim_actual", default_cost)
+    return {"outcome": "diff_ready", "tokens": 400_000, "usd": usd}
+
+
+def review(ticket: dict) -> str:
+    """Simulated reviewer verdict: 'approve' | 'changes' | 'flag'.
+
+    spec.sim.review_rejections = N means the first N reviews request changes.
+    """
+    sim = ticket["spec"].get("sim", {})
+    rounds_done = ticket["execution"].get("review_rounds", 0)
+    if rounds_done < sim.get("review_rejections", 0):
+        return "changes"
+    return "approve"
+
+
+def spawn_real_builder(ticket: dict, sandbox_path: str) -> None:
+    """Where the Claude Agent SDK call goes when you graduate from simulation.
+
+    A WORKING implementation exists in agents_live.py + live.py, driving the
+    Claude Code CLI headlessly (same engine, uses your local login). The SDK
+    variant below buys streaming and in-process hooks (pip install claude-agent-sdk):
+
+        from claude_agent_sdk import query, ClaudeAgentOptions
+
+        options = ClaudeAgentOptions(
+            cwd=sandbox_path,                  # the ticket's git worktree
+            model=ticket["execution"]["model"],
+            permission_mode="acceptEdits",     # edits yes, arbitrary bash no
+            max_turns=40,                      # crude budget rail at SDK level
+        )
+        async for message in query(prompt=render_prompt(ticket), options=options):
+            meter_tokens(ticket, message)      # feeds record_spend() in the DB
+
+    The prompt is rendered from spec + acceptance + review_notes ONLY — the
+    ticket is the prompt (design doc, principle 2). The builder's exit does
+    not transition the ticket; it merely *requests* verification.
+    """
+    raise NotImplementedError("simulation only — see docstring for the real wiring")
+
+
+def render_prompt(ticket: dict) -> str:
+    """The ticket, serialized as the builder's entire world."""
+    spec = ticket["spec"]
+    lines = [
+        f"# {ticket['id']}: {ticket['title']}",
+        "",
+        f"## Goal\n{spec.get('goal', '')}",
+        "## Constraints",
+        *(f"- {c}" for c in spec.get("constraints", [])),
+        "## Non-goals (do NOT touch)",
+        *(f"- {n}" for n in spec.get("non_goals", [])),
+        "## Acceptance (all must pass; CI verifies, not you)",
+        *(f"- {a}" for a in ticket["acceptance"]),
+    ]
+    notes = ticket["execution"].get("review_notes", [])
+    if notes:
+        lines += ["## Reviewer feedback from previous attempt", *(f"- {n}" for n in notes)]
+    return "\n".join(lines)

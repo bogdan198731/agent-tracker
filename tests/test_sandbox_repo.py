@@ -1,0 +1,166 @@
+"""Per-ticket target folder: the worktree is cut from the ticket's chosen repo."""
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from orchestrator import sandbox
+
+
+class RepoSelection(unittest.TestCase):
+    def test_repo_for_default_and_override(self):
+        self.assertEqual(sandbox.repo_for({"spec": {}}), sandbox.TOYREPO)
+        self.assertEqual(sandbox.repo_for({"spec": {"repo": str(Path("x/y").resolve())}}),
+                         Path("x/y").resolve())
+
+    def test_worktree_is_cut_from_the_chosen_repo(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "myproj"
+            repo.mkdir()
+            (repo / "marker.txt").write_text("hello from myproj", encoding="utf-8")
+            for args in (["init", "-q"], ["checkout", "-q", "-b", "main"],
+                         ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                         ["add", "-A"], ["commit", "-q", "-m", "init"]):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+            ticket = {"id": "TEST-REPO-1", "spec": {"repo": str(repo)}}
+            try:
+                wt = sandbox.create(ticket["id"], sandbox.repo_for(ticket))
+                # The chosen repo's content is present in the worktree, proving the
+                # worktree was cut from THAT repo, not the default toyrepo.
+                self.assertTrue((wt / "marker.txt").exists())
+                self.assertEqual((wt / "marker.txt").read_text(encoding="utf-8"),
+                                 "hello from myproj")
+            finally:
+                sandbox.remove(ticket["id"], sandbox.repo_for(ticket))
+
+
+class StaleDebris(unittest.TestCase):
+    def test_create_heals_an_interrupted_runs_leftovers(self):
+        """The wedge that stranded EPIC-1-3: a crashed run leaves the worktree DIR
+        (unregistered — `worktree remove` refuses it) and the ticket branch behind;
+        create() must clear both and still cut a fresh worktree."""
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "proj"
+            repo.mkdir()
+            (repo / "a.txt").write_text("x", encoding="utf-8")
+            for args in (["init", "-q"], ["checkout", "-q", "-b", "main"],
+                         ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                         ["add", "-A"], ["commit", "-q", "-m", "init"]):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+            tid = "TEST-STALE-1"
+            try:
+                # simulate the crash: worktree created, then metadata dropped while
+                # the dir and branch survive (what a killed server leaves behind)
+                sandbox.create(tid, repo)
+                wt_dir = sandbox.worktree_path(tid)
+                subprocess.run(["git", "worktree", "prune"], cwd=repo, capture_output=True)
+                (wt_dir / ".git").unlink()      # unregister: dir is now plain leftover
+                subprocess.run(["git", "worktree", "prune"], cwd=repo, capture_output=True)
+                left = subprocess.run(["git", "worktree", "list"], cwd=repo,
+                                      capture_output=True, text=True).stdout
+                self.assertNotIn(tid.lower(), left)          # git forgot the worktree
+                self.assertTrue(wt_dir.exists())             # ...but the dir remains
+
+                wt = sandbox.create(tid, repo)               # must self-heal, not raise
+                self.assertTrue((wt / "a.txt").exists())
+                br = subprocess.run(["git", "branch", "--list", sandbox.branch_name(tid)],
+                                    cwd=repo, capture_output=True, text=True).stdout
+                self.assertIn(sandbox.branch_name(tid), br)  # fresh branch in place
+            finally:
+                sandbox.remove(tid, repo)
+
+    def test_remove_deletes_the_ticket_branch_too(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "proj"
+            repo.mkdir()
+            (repo / "a.txt").write_text("x", encoding="utf-8")
+            for args in (["init", "-q"], ["checkout", "-q", "-b", "main"],
+                         ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                         ["add", "-A"], ["commit", "-q", "-m", "init"]):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+            sandbox.create("TEST-TIDY-1", repo)
+            sandbox.remove("TEST-TIDY-1", repo)
+            br = subprocess.run(["git", "branch", "--list", "tickets/test-tidy-1"],
+                                cwd=repo, capture_output=True, text=True).stdout
+            self.assertEqual(br.strip(), "")                 # no branch pile-up
+
+
+class MergeConflicts(unittest.TestCase):
+    def test_conflict_aborts_and_leaves_main_pristine(self):
+        """The albine wedge: two branches editing the same file; the loser's merge
+        must raise MergeConflict AND abort — main stays clean, later merges work."""
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "proj"
+            repo.mkdir()
+            (repo / "page.txt").write_text("base\n", encoding="utf-8")
+            for args in (["init", "-q"], ["checkout", "-q", "-b", "main"],
+                         ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                         ["add", "-A"], ["commit", "-q", "-m", "init"]):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+            for tid, text in (("CF-1", "one\n"), ("CF-2", "two\n")):
+                wt = sandbox.create(tid, repo)
+                (wt / "page.txt").write_text(text, encoding="utf-8")
+                sandbox.stage_and_commit(tid, 1)
+
+            self.assertTrue(sandbox.merge("CF-1", "first", repo) in (True, False))  # lands
+            with self.assertRaises(sandbox.MergeConflict):
+                sandbox.merge("CF-2", "second", repo)                # conflicts...
+
+            status = subprocess.run(["git", "status", "--porcelain"], cwd=repo,
+                                    capture_output=True, text=True).stdout
+            self.assertEqual(status.strip(), "")                     # ...but main is clean
+            self.assertFalse((repo / ".git" / "MERGE_HEAD").exists())  # no half-done merge
+            self.assertEqual((repo / "page.txt").read_text(encoding="utf-8"), "one\n")
+
+            # a third, non-conflicting ticket can still merge afterwards
+            wt = sandbox.create("CF-3", repo)
+            (wt / "other.txt").write_text("fine\n", encoding="utf-8")
+            sandbox.stage_and_commit("CF-3", 1)
+            sandbox.merge("CF-3", "third", repo)
+            self.assertTrue((repo / "other.txt").exists())
+
+            # reconcile: the HARNESS merges main into the loser's worktree, leaving
+            # conflict markers for the agent to edit — the agent never runs git
+            conflicted = sandbox.reconcile("CF-2", repo)
+            self.assertEqual(conflicted, ["page.txt"])
+            wt2 = sandbox.worktree_path("CF-2")
+            body = (wt2 / "page.txt").read_text(encoding="utf-8")
+            self.assertIn("<<<<<<<", body)                 # markers await the agent
+            (wt2 / "page.txt").write_text("one and two\n", encoding="utf-8")  # 'agent' resolves
+            self.assertTrue(sandbox.stage_and_commit("CF-2", 2))  # completes the merge
+            sandbox.merge("CF-2", "second retry", repo)     # now lands clean
+            self.assertEqual((repo / "page.txt").read_text(encoding="utf-8"), "one and two\n")
+            for tid in ("CF-1", "CF-2", "CF-3"):
+                sandbox.remove(tid, repo)
+
+
+class PlainFolder(unittest.TestCase):
+    def test_plain_folder_is_edited_in_place_without_git(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / "just_local"  # not a git repo, doesn't exist yet
+            ticket = {"id": "PLAIN-1", "spec": {"repo": str(folder)},
+                      "acceptance": [{"kind": "command", "run": 'python -c "pass"',
+                                      "expect": "exit 0"}]}
+
+            self.assertFalse(sandbox.is_git_repo(folder))
+            wd = sandbox.prepare(ticket)                     # creates folder + snapshot
+            self.assertEqual(wd, folder)
+            self.assertEqual(sandbox.workdir(ticket), folder)  # work in the folder itself
+            self.assertFalse((folder / ".git").exists())       # never gitified
+
+            self.assertFalse(sandbox.commit(ticket, 1))      # nothing changed yet
+            (folder / "app.py").write_text("print('hi')\n", encoding="utf-8")  # 'agent' edit
+            self.assertTrue(sandbox.commit(ticket, 1))       # change detected
+
+            self.assertIn("print('hi')", sandbox.review_diff(ticket))  # diff for reviewer
+            self.assertTrue(sandbox.integrate(ticket))       # no-op merge, re-check green
+            sandbox.teardown(ticket)
+            self.assertTrue((folder / "app.py").exists())    # folder untouched by teardown
+
+
+if __name__ == "__main__":
+    unittest.main()

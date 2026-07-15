@@ -1,0 +1,424 @@
+"""The v1 orchestrator loop: Postgres-backed, one process, no queues.
+
+    pip install "psycopg[binary]"
+    docker compose up -d          # Postgres with schema.sql auto-applied
+    python -m orchestrator.seed   # three demo tickets (simulated workers)
+    python -m orchestrator.orchestrator
+
+Each tick sweeps the board and advances every ticket whose next step is owned
+by the system, the workers, or CI. All state changes go through
+transition_ticket() in SQL — this process holds no state. Escalated tickets
+wait for a human (resolve via psql, see README).
+
+The effect-producing steps (build, CI, review, merge) are delegated to a
+backend (orchestrator/backends.py). Default is simulation. Set
+AGENT_TRACKER_LIVE=1 to spawn REAL Claude workers in a git worktree on
+toyrepo/ — seed a live-shaped ticket first: python -m orchestrator.seed_live.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # pragma: no cover
+    raise SystemExit('the DB-backed orchestrator needs: pip install "psycopg[binary]"')
+
+from . import backends, context, dispatcher, marketplace, pool, postmortem, rails
+
+DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
+LIVE = os.environ.get("AGENT_TRACKER_LIVE") == "1"
+MARKET = os.environ.get("AGENT_TRACKER_MARKET") == "1"
+BACKEND = backends.select(LIVE)
+# The slow, DB-free steps (build/review/CI) run through this pool: inline in sim
+# (tick-by-tick behavior unchanged), a WIP-sized thread pool in live so disjoint
+# tickets build concurrently instead of one at a time.
+POOL = pool.select(LIVE, dispatcher.WIP_LIMIT)
+
+WAITING_ON_OTHERS = ["done", "abandoned", "escalated"]
+_HELD_NOTICES: set[tuple[str, str]] = set()
+_LINT_NOTICES: set[tuple] = set()
+
+
+def load_lint_rules(cur) -> list[dict]:
+    """Rules the postmortem loop has learned from shipped tickets."""
+    cur.execute("select id, description, match_files, require_kb, source_ticket from lint_rules")
+    return [dict(r) for r in cur.fetchall()]
+
+
+def run_auction(cur, t: dict) -> dict:
+    """Marketplace dispatch (section 8.1): builders bid, the auctioneer awards by
+    reputation-adjusted cost. Returns the execution routing for the winner."""
+    difficulty = (t["spec"] or {}).get("difficulty", "medium")
+    cur.execute("select id, model, reputation from agents where active and role = 'builder'")
+    agents = [dict(r) for r in cur.fetchall()]
+    reps, truth, models, endpoints, bids = {}, {}, {}, {}, []
+    for a in agents:
+        r = a["reputation"] or {}  # doubles as the agent config blob (bidding + endpoint)
+        cost = (r.get("true_cost") or {}).get(difficulty, 2.5)
+        reps[a["id"]] = r.get("rep", marketplace.NEUTRAL_REPUTATION)
+        truth[a["id"]], models[a["id"]] = cost, a["model"]
+        endpoints[a["id"]] = {"base": r.get("base_url"), "price": r.get("price_per_mtok")}
+        bids.append(marketplace.Bid(a["id"], round(cost * r.get("optimism", 1.0), 3),
+                                    min(1.0, r.get("optimism", 1.0)), f"handle {difficulty}"))
+    if not bids:  # no registered agents — fall back to default (single) dispatch
+        return BACKEND.dispatch_routing(t)
+    winner = marketplace.award(bids, reps, "calibrated")
+    print(f"  [{t['id']}] auction ({difficulty}): "
+          + ", ".join(f"{b.agent_id} ${b.est_cost:.3f}" for b in bids)
+          + f"  -> {winner.agent_id}")
+    cur.execute("""insert into events (ticket_id, kind, payload, actor)
+                   values (%s, 'bid.awarded', %s::jsonb, 'system:auctioneer')""",
+                (t["id"], json.dumps({"winner": winner.agent_id, "bid": winner.est_cost,
+                                      "bidders": [b.agent_id for b in bids]})))
+    routing = {"assignee": winner.agent_id, "model": models[winner.agent_id],
+               "bid_est": winner.est_cost, "sim_actual": truth[winner.agent_id],
+               "difficulty": difficulty}
+    if endpoints[winner.agent_id].get("base"):  # non-Claude agent with its own endpoint
+        routing["endpoint"] = endpoints[winner.agent_id]
+    return routing
+
+
+def pinned_routing(cur, t: dict) -> dict | None:
+    """A human-pinned agent (spec.agent, set at the draft/escalated gates) overrides
+    both the auction and the default dispatch — the human outranks the market.
+    Unknown or inactive pins fall back to normal dispatch instead of wedging."""
+    aid = (t["spec"] or {}).get("agent")
+    if not aid:
+        return None
+    cur.execute("select id, model, reputation from agents where id = %s and active", (aid,))
+    a = cur.fetchone()
+    if a is None:
+        print(f"  [{t['id']}] pinned agent '{aid}' is not registered/active — normal dispatch")
+        return None
+    rep = a["reputation"] or {}
+    routing = {"assignee": a["id"], "model": a["model"], "pinned": True,
+               "difficulty": (t["spec"] or {}).get("difficulty", "medium")}
+    if rep.get("base_url"):  # the agent's own endpoint travels with the ticket
+        routing["endpoint"] = {"base": rep.get("base_url"), "price": rep.get("price_per_mtok")}
+    print(f"  [{t['id']}] dispatch pinned by human -> {aid}")
+    return routing
+
+
+def update_agent_reputation(cur, t: dict) -> None:
+    """After a marketplace ticket ships, move the winner's reputation toward the
+    realized actual/bid ratio — the fleet's calibration learns from every ticket."""
+    ex = t["execution"]
+    agent_id, bid = ex.get("assignee"), ex.get("bid_est")
+    if not agent_id or bid is None:
+        return
+    cur.execute("select coalesce(sum(usd), 0) as spent from spend_ledger where ticket_id = %s",
+                (t["id"],))
+    actual = float(cur.fetchone()["spent"])
+    cur.execute("select reputation from agents where id = %s for update", (agent_id,))
+    row = cur.fetchone()
+    if row is None:
+        return
+    rep_json = row["reputation"] or {}
+    old = rep_json.get("rep", marketplace.NEUTRAL_REPUTATION)
+    rep_json["rep"] = marketplace.update_reputation(old, bid, actual)
+    cur.execute("update agents set reputation = %s::jsonb where id = %s",
+                (json.dumps(rep_json), agent_id))
+    print(f"  [{t['id']}] reputation: {agent_id} {old} -> {rep_json['rep']} "
+          f"(bid ${bid:.3f}, actual ${actual:.2f})")
+
+
+def run_postmortem(cur, t: dict) -> None:
+    """Mine a shipped ticket into KB entries + learned lint rules (section 8.4).
+    The design's 'spawn postmortem agent' side effect of merge_completed."""
+    learned = postmortem.mine(
+        t, attempts=t["execution"].get("attempt", 1),
+        feedback=t["execution"].get("feedback"))
+    for e in learned["kb_entries"]:
+        cur.execute(
+            """insert into kb_entries (id, title, body, source_ticket, expires_at)
+               values (%s, %s, %s, %s, now() + make_interval(days => %s))
+               on conflict (id) do nothing""",
+            (e["id"], e["title"], e["body"], e["source_ticket"], e["ttl_days"]))
+    for r in learned["lint_rules"]:
+        cur.execute(
+            """insert into lint_rules (id, description, match_files, require_kb, source_ticket)
+               values (%s, %s, %s, %s, %s) on conflict (id) do nothing""",
+            (r["id"], r["description"], r["match_files"], r["require_kb"], r["source_ticket"]))
+    if learned["kb_entries"] or learned["lint_rules"]:
+        rule_note = f", +{len(learned['lint_rules'])} lint rule(s)" if learned["lint_rules"] else ""
+        print(f"  [{t['id']}] postmortem: +{len(learned['kb_entries'])} KB entry(s){rule_note}")
+    cur.execute(
+        """insert into events (ticket_id, kind, payload, actor)
+           values (%s, 'kb.entry_added', %s::jsonb, 'agent:postmortem-1')""",
+        (t["id"], json.dumps({"kb": [e["id"] for e in learned["kb_entries"]],
+                              "rules": [r["id"] for r in learned["lint_rules"]]})))
+
+
+def inflight_footprints(cur, exclude_id: str) -> list[tuple[str, set[str]]]:
+    """Every active ticket's predicted file footprint — the dispatcher's view of
+    what the fleet is currently touching. Read within the tick's transaction, so
+    tickets dispatched earlier in the same sweep are already visible here."""
+    cur.execute(
+        "select id, spec from tickets where state::text = any(%s) and id <> %s",
+        (list(dispatcher.ACTIVE_STATES), exclude_id),
+    )
+    return [(r["id"], set((r["spec"] or {}).get("files") or [])) for r in cur.fetchall()]
+
+
+def transition(cur, ticket_id: str, trigger: str, actor: str, payload: dict | None = None) -> str:
+    cur.execute(
+        "select transition_ticket(%s, %s, %s, %s::jsonb)",
+        (ticket_id, trigger, actor, json.dumps(payload or {})),
+    )
+    new_state = cur.fetchone()["transition_ticket"]
+    print(f"  [{ticket_id}] -> {new_state:12s} {trigger} ({actor})")
+    return new_state
+
+
+def tick(conn) -> int:
+    """One sweep of the board. Returns how many transitions were performed."""
+    moves = 0
+    with conn.cursor(row_factory=dict_row) as cur:
+        # Simulation must never consume real work: a ticket that targets a real
+        # folder (spec.repo) is only advanced by the LIVE backend. Without this, a
+        # sim Run "ships" repo tickets green while producing zero files.
+        real_guard = "" if BACKEND.live else " and (spec->>'repo') is null"
+        cur.execute(
+            "select * from tickets where state::text != all(%s) and type <> 'epic'"
+            + real_guard + " order by priority, created_at",
+            (WAITING_ON_OTHERS,),
+        )
+        for t in cur.fetchall():
+            moves += advance(cur, t)
+        conn.commit()
+    return moves
+
+
+def _with_feedback(execution: dict, entry: str) -> list[str]:
+    """Append CI/review feedback to the list carried in the execution zone, so the
+    next build (which reloads the ticket fresh from the DB) sees it. jsonb `||`
+    replaces the whole key, so we pass the full updated list back."""
+    return (execution.get("feedback") or []) + [entry]
+
+
+def _pump(t: dict, phase: str, fn) -> tuple[str, object]:
+    """Drive a slow backend step through POOL without blocking the tick.
+
+    Returns ('running', None) while work is in flight, ('done', result) once it
+    finishes, or ('error', exc) if it raised. The step runs on a copy of the ticket
+    (workers never touch the DB); the caller applies the resulting transition. In sim
+    the pool is inline, so this collapses to a same-tick call and behavior is unchanged.
+    """
+    key = (t["id"], t["execution"].get("attempt", 1), phase)
+    if POOL.status(key) == "absent":
+        POOL.submit(key, fn, dict(t))
+    if POOL.status(key) == "running":
+        return "running", None
+    try:
+        return "done", POOL.take(key)
+    except Exception as e:  # noqa: BLE001 — a crashed agent shouldn't wedge the loop
+        return "error", e
+
+
+def advance(cur, t: dict) -> int:
+    """Advance one ticket by at most one transition. Guards run here (in code);
+    transition_ticket() re-checks legality and actor kind in SQL."""
+    state, tid = t["state"], t["id"]
+    execution = t["execution"]
+    attempt = execution.get("attempt", 1)
+    max_attempts = t["budget"].get("attempts", 3)
+
+    if state == "draft":
+        problems = rails.spec_lint(t) + rails.check_learned_rules(t, load_lint_rules(cur))
+        if problems:
+            key = (tid, tuple(problems))
+            if key not in _LINT_NOTICES:          # print each distinct failure once
+                _LINT_NOTICES.add(key)
+                print(f"  [{tid}] spec lint FAILED: {problems} (stays in draft)")
+            return 0
+        transition(cur, tid, "spec_lint_passed", "system:spec-lint")
+
+    elif state == "ready":
+        cur.execute("select 1 from dispatchable where id = %s", (tid,))
+        if cur.fetchone() is None:
+            return 0  # dependencies still open — stays ready
+        ok, why = dispatcher.may_dispatch(
+            dispatcher.footprint(t), inflight_footprints(cur, tid), dispatcher.WIP_LIMIT)
+        if not ok:
+            if (tid, why) not in _HELD_NOTICES:      # print each hold reason once
+                _HELD_NOTICES.add((tid, why))
+                print(f"  [{tid}] held by dispatcher: {why}")
+            return 0
+        routing = pinned_routing(cur, t) or (
+            run_auction(cur, t) if MARKET else BACKEND.dispatch_routing(t))
+        transition(cur, tid, "dispatched", "system:dispatcher", {"execution": routing})
+
+    elif state == "queued":
+        try:
+            BACKEND.prepare_sandbox(t)  # cut the worktree (live) / no-op (sim)
+        except Exception as e:  # a doomed prepare must escalate, not wedge the queue
+            transition(cur, tid, "sandbox_failed", "system:orchestrator",
+                       {"note": f"sandbox prepare failed: {e}"})
+            return 1
+        # fresh worktree, fresh context: feedback from a previous incarnation
+        # describes problems that no longer exist and derails the builder
+        transition(cur, tid, "worker_spawned", "system:orchestrator",
+                   {"execution": {"attempt": attempt, "feedback": []}})
+
+    elif state == "in_progress":
+        phase, result = _pump(t, "build", BACKEND.build)
+        if phase == "running":
+            return 0                      # agent still working (off-thread); collect later
+        if phase == "error":
+            transition(cur, tid, "needs_human", f"agent:{execution.get('assignee', 'builder')}",
+                       {"note": f"builder crashed: {result}"})
+            return 1
+        print(f"  [{tid}] builder: {result['note']}")
+        cur.execute("select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int)",
+                    (tid, attempt, result["tokens"], result["usd"], 60))
+        if cur.fetchone()["record_spend"]:  # budget guard says stop
+            transition(cur, tid, "budget_exhausted", "system:budget-guard")
+        elif not result["diff_nonempty"]:
+            # Builder produced nothing under budget — usually it disputes the
+            # review. A concrete question for the human, not an infinite loop.
+            transition(cur, tid, "needs_human", f"agent:{execution['assignee']}",
+                       {"note": "builder made no change; likely disputes the review"})
+        else:
+            transition(cur, tid, "verification_requested",
+                       f"agent:{execution['assignee']}")
+
+    elif state == "verifying":
+        phase, result = _pump(t, "checks", BACKEND.run_checks)
+        if phase == "running":
+            return 0                      # CI suite still running (off-thread)
+        if phase == "error":
+            transition(cur, tid, "checks_failed_exhausted", "ci:local-runner",
+                       {"note": f"CI crashed: {result}"})
+            return 1
+        green, failures = result
+        if green:
+            transition(cur, tid, "checks_passed", "ci:local-runner")
+        elif attempt < max_attempts:
+            payload = {"attempt": attempt + 1}
+            if BACKEND.live:
+                payload["feedback"] = _with_feedback(
+                    execution, "CI checks failed:\n" + "\n".join(failures))
+            transition(cur, tid, "checks_failed_retry", "ci:local-runner",
+                       {"execution": payload})
+        else:
+            transition(cur, tid, "checks_failed_exhausted", "ci:local-runner")
+
+    elif state == "in_review":
+        phase, rev = _pump(t, "review", BACKEND.review)
+        if phase == "running":
+            return 0                      # reviewer still reading the diff (off-thread)
+        if phase == "error":
+            transition(cur, tid, "review_flagged", "agent:reviewer-1",
+                       {"note": f"reviewer crashed: {rev}"})
+            return 1
+        if BACKEND.live:  # the reviewer is a real call — meter it against the budget too
+            print(f"  [{tid}] reviewer: {rev['verdict']} (${rev['usd']:.2f})")
+            cur.execute("select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int, 'reviewer')",
+                        (tid, attempt, rev["tokens"], rev["usd"], 0))
+            if cur.fetchone()["record_spend"]:
+                transition(cur, tid, "budget_exhausted", "system:budget-guard")
+                return 1
+        verdict, notes = rev["verdict"], rev["notes"]
+        rounds = execution.get("review_rounds", 0) + 1
+        if verdict == "approve":
+            if t["risk"].get("irreversible", False):
+                cur.execute("select 1 from events where ticket_id = %s and kind = 'human.signoff'",
+                            (tid,))
+                if cur.fetchone() is None:
+                    print(f"  [{tid}] review approved but irreversible — waiting for human sign-off")
+                    return 0
+            transition(cur, tid, "review_approved", "agent:reviewer-1",
+                       {"execution": {"review_rounds": rounds}})
+        elif attempt < max_attempts:
+            payload = {"attempt": attempt + 1, "review_rounds": rounds}
+            if BACKEND.live:
+                payload["feedback"] = _with_feedback(
+                    execution, "Reviewer requested changes:\n" + notes[-1500:])
+            transition(cur, tid, "changes_requested", "agent:reviewer-1",
+                       {"execution": payload})
+        else:
+            transition(cur, tid, "review_flagged", "agent:reviewer-1",
+                       {"note": "review unresolved after max attempts"})
+
+    elif state == "approved":
+        transition(cur, tid, "merge_started", "ci:merge-queue")
+
+    elif state == "merging":
+        from . import sandbox as _sandbox
+        try:
+            post_green = BACKEND.merge(t)
+        except _sandbox.MergeConflict as e:
+            # a sibling merged first — the HARNESS merges main into the worktree
+            # (agents edit files, they don't run git) and the builder resolves the
+            # markers on the next attempt (design's rebase_conflict)
+            payload = {"attempt": attempt + 1}
+            if BACKEND.live:
+                try:
+                    conflicted = _sandbox.reconcile(tid, _sandbox.repo_for(t))
+                except Exception as rec_err:  # noqa: BLE001
+                    conflicted, e = [], RuntimeError(f"{e}; reconcile also failed: {rec_err}")
+                note = ("Main moved while you worked (another ticket merged first). "
+                        "The harness has already run `git merge main` in your worktree; "
+                        + (f"CONFLICT MARKERS are now in: {', '.join(conflicted)}. Edit those "
+                           "files to resolve every marker so BOTH features keep working, "
+                           "then make the test suite pass."
+                           if conflicted else
+                           "it merged cleanly — re-run the tests and make sure everything "
+                           "still passes.")
+                        )
+                payload["feedback"] = _with_feedback(execution, note)
+            transition(cur, tid, "rebase_conflict", "ci:merge-queue",
+                       {"execution": payload})
+            return 1
+        transition(cur, tid, "merge_completed", "ci:merge-queue",
+                   {"note": f"post-merge checks {'green' if post_green else 'RED'}"})
+        BACKEND.cleanup(t)
+        run_postmortem(cur, t)  # spawn postmortem agent → KB + learned lint rules
+        if MARKET and BACKEND.live:
+            # Reputation learns only from REAL spend. Simulated costs are fiction —
+            # letting them in once branded an honest $0.01 bidder a 250x liar.
+            update_agent_reputation(cur, t)
+        if BACKEND.live:
+            context.refresh_for_ticket(cur, t)  # the project's CONTEXT.md learns the merge
+
+    elif state == "blocked":
+        transition(cur, tid, "triage_escalated", "agent:triage-1")
+        if BACKEND.live:
+            context.refresh_for_ticket(cur, t)  # open issue lands in the project's CONTEXT.md
+
+    else:
+        return 0
+    return 1
+
+
+def main() -> None:
+    with psycopg.connect(DSN) as conn:
+        print(f"orchestrator connected: {DSN}")
+        print(f"backend: {'LIVE (real Claude workers on toyrepo)' if LIVE else 'simulation'}")
+        idle_ticks = 0
+        while idle_ticks < 3:
+            moves = tick(conn)
+            busy = POOL.busy()            # builds may still be running off-thread
+            idle_ticks = idle_ticks + 1 if (moves == 0 and not busy) else 0
+            time.sleep(0.2 if (moves or busy) else 1.0)
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("select * from board order by state")
+            print("\nboard (quiescent — escalated tickets wait for a human):")
+            for row in cur.fetchall():
+                print(f"  {row['state']:12s} {row['tickets']}  {row['ids']}")
+            cur.execute("select id, title from human_queue")
+            for row in cur.fetchall():
+                print(f"\nhuman queue: {row['id']} — {row['title']}")
+                print(f"  resolve:  select transition_ticket('{row['id']}', "
+                      f"'human_resolved', 'human:bogdan');")
+                print(f"  abandon:  select transition_ticket('{row['id']}', "
+                      f"'human_abandoned', 'human:bogdan');")
+
+
+if __name__ == "__main__":
+    main()

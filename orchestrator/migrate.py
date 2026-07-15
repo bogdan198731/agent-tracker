@@ -1,0 +1,93 @@
+"""Idempotent migrations for DBs created before a schema addition.
+
+    python -m orchestrator.migrate
+
+schema.sql runs only on a fresh volume, so an existing database misses tables
+added later. This applies them with `create table if not exists`. Safe to run
+repeatedly. (In production this would be a versioned migration tool; for v1 the
+learning loop's one table is all we need.)
+"""
+
+from __future__ import annotations
+
+import os
+
+try:
+    import psycopg
+except ImportError:  # pragma: no cover
+    raise SystemExit('migrations need: pip install "psycopg[binary]"')
+
+DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
+
+DDL = """
+create table if not exists lint_rules (
+  id            text primary key,
+  description   text not null,
+  match_files   text[] not null default '{}',
+  require_kb    text not null,
+  source_ticket text references tickets (id),
+  created_at    timestamptz not null default now()
+);
+
+-- spend attribution by role (builder | reviewer) for the cost analytics panel
+alter table spend_ledger add column if not exists role text not null default 'builder';
+
+-- sandbox prepare failures escape queued instead of wedging the fleet loop
+insert into allowed_transitions (from_state, to_state, trigger_name, actor)
+values ('queued', 'blocked', 'sandbox_failed', 'system')
+on conflict (from_state, trigger_name) do nothing;
+
+-- the 5-arg record_spend is replaced by a 6-arg version with a defaulted role;
+-- drop the old overload so calls stay unambiguous
+drop function if exists record_spend(text, int, bigint, numeric, int);
+
+create or replace function record_spend(
+  p_ticket  text,
+  p_attempt int,
+  p_tokens  bigint,
+  p_usd     numeric,
+  p_seconds int,
+  p_role    text default 'builder'
+) returns boolean as $$
+declare
+  v_budget jsonb;
+  v_tokens bigint; v_usd numeric; v_seconds bigint;
+  v_over boolean;
+begin
+  select budget into v_budget from tickets where id = p_ticket for update;
+  if not found then
+    raise exception 'unknown ticket %', p_ticket;
+  end if;
+
+  insert into spend_ledger (ticket_id, attempt, tokens, usd, wall_clock_seconds, role)
+  values (p_ticket, p_attempt, p_tokens, p_usd, p_seconds, p_role);
+
+  select sum(tokens), sum(usd), sum(wall_clock_seconds)
+  into v_tokens, v_usd, v_seconds
+  from spend_ledger where ticket_id = p_ticket;
+
+  v_over := v_tokens > (v_budget ->> 'tokens')::bigint
+         or v_usd    > (v_budget ->> 'cost_usd_cap')::numeric
+         or v_seconds > (v_budget ->> 'wall_clock_minutes')::bigint * 60;
+
+  insert into events (ticket_id, kind, payload, actor)
+  values (p_ticket,
+          case when v_over then 'budget.exhausted' else 'budget.tick' end,
+          jsonb_build_object('tokens', v_tokens, 'usd', v_usd,
+                             'wall_clock_seconds', v_seconds),
+          'system:budget-guard');
+
+  return v_over;
+end $$ language plpgsql;
+"""
+
+
+def main() -> None:
+    with psycopg.connect(DSN) as conn, conn.cursor() as cur:
+        cur.execute(DDL)
+        conn.commit()
+        print("migrations applied (lint_rules, spend_ledger.role + record_spend/6)")
+
+
+if __name__ == "__main__":
+    main()

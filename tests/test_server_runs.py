@@ -1,0 +1,146 @@
+"""The UI run-guard: a sim run is exclusive, but several live builds run at once.
+
+Sim and live share the orchestrator's module-global backend, so a sim sweep can't
+overlap a live build. Live builds, though, share one thread pool and are meant to run
+concurrently — this pins that policy and the backend/pool swap that backs it, without
+threads, a DB, or any agent call.
+"""
+
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from orchestrator import orchestrator as orch
+from ui import server
+
+
+class RunGuard(unittest.TestCase):
+    def setUp(self):
+        self._b, self._p = orch.BACKEND, orch.POOL
+        server._run_state["sim"] = False
+        server._run_state["live"] = set()
+        orch.BACKEND, orch.POOL = server._SIM_BACKEND, server._SIM_POOL
+
+    def tearDown(self):
+        server._run_state["sim"] = False
+        server._run_state["live"] = set()
+        orch.BACKEND, orch.POOL = self._b, self._p
+
+    def test_live_builds_run_concurrently(self):
+        self.assertTrue(server._start_live("A"))
+        self.assertTrue(server._start_live("B"))          # second live build allowed
+        self.assertEqual(server._run_state["live"], {"A", "B"})
+        self.assertIs(orch.BACKEND, server._LIVE_BACKEND)  # swapped to real agents
+        self.assertIs(orch.POOL, server._LIVE_POOL)        # ...and the concurrent pool
+
+    def test_starting_the_same_ticket_twice_is_refused(self):
+        self.assertTrue(server._start_live("A"))
+        self.assertFalse(server._start_live("A"))          # already in flight
+
+    def test_sim_is_blocked_while_live_runs_and_backend_restores(self):
+        self.assertTrue(server._start_live("A"))
+        self.assertFalse(server._start_sim())              # sim can't share the backend
+        server._finish_live("A")
+        self.assertEqual(server._run_state["live"], set())
+        self.assertIs(orch.BACKEND, server._SIM_BACKEND)   # restored once nothing live
+        self.assertIs(orch.POOL, server._SIM_POOL)
+
+    def test_live_is_blocked_during_a_sim_run(self):
+        self.assertTrue(server._start_sim())
+        self.assertFalse(server._start_live("A"))
+        self.assertFalse(server._start_sim())              # and no second sim run
+        server._finish_sim()
+        self.assertTrue(server._start_live("A"))           # free again afterwards
+
+    def test_backend_stays_live_until_the_last_build_finishes(self):
+        server._start_live("A")
+        server._start_live("B")
+        server._finish_live("A")
+        self.assertIs(orch.BACKEND, server._LIVE_BACKEND)  # B still building
+        server._finish_live("B")
+        self.assertIs(orch.BACKEND, server._SIM_BACKEND)   # now restored
+
+    def test_fleet_reserves_every_child_atomically(self):
+        self.assertTrue(server._start_live_many(["E-1", "E-2", "E-3"]))
+        self.assertEqual(server._run_state["live"], {"E-1", "E-2", "E-3"})
+        # any overlap refuses the whole set — no partial reservation
+        self.assertFalse(server._start_live_many(["E-3", "X-1"]))
+        self.assertNotIn("X-1", server._run_state["live"])
+        self.assertFalse(server._start_live("E-2"))        # single build of a child too
+
+    def test_disjoint_fleets_run_side_by_side(self):
+        self.assertTrue(server._start_live_many(["E-1", "E-2"]))
+        self.assertTrue(server._start_live_many(["F-1", "F-2"]))  # second epic, no overlap
+        server._finish_live_many(["E-1", "E-2"])
+        self.assertIs(orch.BACKEND, server._LIVE_BACKEND)  # F still building
+        server._finish_live_many(["F-1", "F-2"])
+        self.assertIs(orch.BACKEND, server._SIM_BACKEND)
+
+    def test_fleet_blocks_and_is_blocked_by_sim(self):
+        self.assertTrue(server._start_sim())
+        self.assertFalse(server._start_live_many(["E-1", "E-2"]))
+        server._finish_sim()
+        self.assertTrue(server._start_live_many(["E-1", "E-2"]))
+        self.assertFalse(server._start_sim())
+
+
+class HttpErrors(unittest.TestCase):
+    @staticmethod
+    def _handler(path="/api/ticket"):
+        handler = object.__new__(server.Handler)
+        handler.path = path
+        handler._json = mock.Mock()
+        return handler
+
+    def test_json_forwards_the_http_status(self):
+        handler = object.__new__(server.Handler)
+        handler._send = mock.Mock()
+        handler._json({"ok": False}, status=503)
+        handler._send.assert_called_once_with(
+            503, b'{"ok": false}', "application/json")
+
+    def test_unexpected_post_failure_returns_500(self):
+        handler = self._handler()
+        with mock.patch.object(server.psycopg, "connect",
+                               side_effect=RuntimeError("database unavailable")):
+            handler.do_POST()
+        handler._json.assert_called_once_with(
+            {"ok": False, "error": "database unavailable"}, status=500)
+
+    def test_invalid_post_returns_400(self):
+        handler = self._handler()
+        handler._body = mock.Mock(return_value={})
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        with mock.patch.object(server.psycopg, "connect", return_value=conn), \
+             mock.patch.object(server, "create_ticket",
+                               side_effect=ValueError("goal is required")):
+            handler.do_POST()
+        handler._json.assert_called_once_with(
+            {"ok": False, "error": "goal is required"}, status=400)
+
+
+@unittest.skipUnless(server.os.name == "nt", "native folder dialog is Windows-only")
+class PickFolder(unittest.TestCase):
+    def test_selected_path_comes_back(self):
+        with mock.patch.object(server.subprocess, "run",
+                               return_value=SimpleNamespace(stdout="D:\\my proj\\app\n")):
+            self.assertEqual(server.pick_folder()["path"], "D:\\my proj\\app")
+
+    def test_cancel_returns_none(self):
+        with mock.patch.object(server.subprocess, "run",
+                               return_value=SimpleNamespace(stdout="")):
+            self.assertIsNone(server.pick_folder()["path"])
+
+    def test_one_dialog_at_a_time(self):
+        self.assertTrue(server._pick_lock.acquire(blocking=False))
+        try:
+            out = server.pick_folder()          # second caller is refused, not queued
+            self.assertIsNone(out["path"])
+            self.assertIn("already open", out["note"])
+        finally:
+            server._pick_lock.release()
+
+
+if __name__ == "__main__":
+    unittest.main()
