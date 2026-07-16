@@ -200,6 +200,10 @@ def recovery_prompt(ticket: dict, issue: str) -> str:
         "- A transient runner restriction is `retry` only when no repository change is "
         "needed. A reproducible missing dependency or bad configuration is `repaired` after "
         "you make the repository change.\n"
+        "Do not ask the operator for permission to run a build or test command. Your tool "
+        "access may intentionally exclude that command. Inspect and repair the repository, "
+        "then return the required final marker; the outer harness performs authoritative "
+        "setup and verification after you return.\n"
         "Inspect inherited files and configuration before deciding. Preserve unrelated "
         "work, never commit, never edit CONTEXT.md, and do not weaken tests or acceptance "
         "checks. The harness will run deterministic verification and an independent "
@@ -216,6 +220,11 @@ def recovery_prompt(ticket: dict, issue: str) -> str:
 def parse_recovery(text: str) -> str:
     actions = re.findall(r"(?im)^RECOVERY:\s*(repaired|retry|needs_human)\s*$", text)
     return actions[-1].lower() if actions else "needs_human"
+
+
+def recovery_contract_valid(text: str) -> bool:
+    """Whether the recovery worker honored the machine-readable final-line contract."""
+    return bool(re.findall(r"(?im)^RECOVERY:\s*(repaired|retry|needs_human)\s*$", text))
 
 
 def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
@@ -241,4 +250,6 @@ def run_recovery(ticket: dict, worktree: str, issue: str,
         recovery_prompt(ticket, issue), cwd=worktree, allowed_tools=BUILDER_TOOLS,
         model=model or os.environ.get("AGENT_TRACKER_RECOVERY_MODEL"), max_turns=20,
     )
-    return {**result, "action": parse_recovery(result["text"]), "notes": result["text"]}
+    return {**result, "action": parse_recovery(result["text"]),
+            "contract_valid": recovery_contract_valid(result["text"]),
+            "notes": result["text"]}

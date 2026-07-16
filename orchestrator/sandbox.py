@@ -9,6 +9,7 @@ there is exactly one source of truth for how a ticket touches the repo.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import subprocess
@@ -321,6 +322,24 @@ def changed_files(ticket: dict) -> list[str]:
     before = json.loads(_snapshot_file(ticket["id"]).read_text(encoding="utf-8"))
     after = _snapshot(repo)
     return sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
+
+
+def working_tree_fingerprint(ticket: dict) -> str:
+    """Hash pending workspace state so orchestration can detect an agent's repair.
+
+    This is deliberately independent of the ticket branch's already-committed diff.
+    It lets the harness distinguish a malformed prose-only recovery response from a
+    worker that made a concrete sandbox edit but forgot its final protocol marker.
+    """
+    repo = repo_for(ticket)
+    if is_git_repo(repo):
+        wt = worktree_path(ticket["id"])
+        status = _git(["status", "--porcelain=v1", "--untracked-files=all"], wt).stdout
+        diff = _git(["diff", "--binary", "HEAD"], wt).stdout
+        data = status + "\0" + diff
+    else:
+        data = json.dumps(_snapshot(repo), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8", errors="replace")).hexdigest()
 
 
 def teardown(ticket: dict) -> None:

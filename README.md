@@ -236,6 +236,9 @@ metadata, and objectively invalid generated test fixtures. The recovery agent ma
 the necessary manifest or configuration even when the planner omitted that support file;
 the harness performs setup, refreshes generated lockfiles, and reruns the exact checks.
 Recovery is forbidden from deleting, skipping, or weakening tests just to make CI green.
+If a worker makes a concrete sandbox edit but forgets the final recovery marker, the
+harness treats it only as a candidate repair and validates it through the same setup, CI,
+and review gates. A malformed response with no edit still escalates safely.
 
 The default limit is one recovery pass. Set `AGENT_TRACKER_RECOVERY_CYCLES=0` to disable it
 or choose another bounded value. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;

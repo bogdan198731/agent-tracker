@@ -58,6 +58,8 @@ class LiveBackend(unittest.TestCase):
         result = {"action": "repaired", "notes": "fixed\nRECOVERY: repaired",
                   "tokens": 10, "usd": 0.01, "seconds": 2}
         with mock.patch("orchestrator.backends.sandbox.workdir", return_value="wt"), \
+             mock.patch("orchestrator.backends.sandbox.working_tree_fingerprint",
+                        side_effect=["before", "after"]), \
              mock.patch("orchestrator.backends.runners.run_recovery", return_value=result), \
              mock.patch("orchestrator.backends.sandbox.save_transcript"), \
              mock.patch("orchestrator.backends.sandbox.run_setup", return_value=(True, [])), \
@@ -67,6 +69,40 @@ class LiveBackend(unittest.TestCase):
         commit.assert_called_once_with(t, 3)
         self.assertTrue(out["resolved"])
         self.assertEqual(out["changed_files"], ["x.py"])
+
+    def test_malformed_response_with_a_real_edit_is_still_validated(self):
+        t = ticket()
+        result = {"action": "needs_human", "contract_valid": False,
+                  "notes": "Created vitest.setup.ts. May I run npm test?",
+                  "tokens": 10, "usd": 0.01, "seconds": 2}
+        with mock.patch("orchestrator.backends.sandbox.workdir", return_value="wt"), \
+             mock.patch("orchestrator.backends.sandbox.working_tree_fingerprint",
+                        side_effect=["clean", "edited"]), \
+             mock.patch("orchestrator.backends.runners.run_recovery", return_value=result), \
+             mock.patch("orchestrator.backends.sandbox.save_transcript"), \
+             mock.patch("orchestrator.backends.sandbox.run_setup", return_value=(True, [])), \
+             mock.patch("orchestrator.backends.sandbox.commit") as commit, \
+             mock.patch("orchestrator.backends.sandbox.changed_files",
+                        return_value=["vitest.setup.ts"]):
+            out = backends.LiveBackend().recover(t)
+        self.assertTrue(out["resolved"])
+        self.assertEqual(out["action"], "repaired")
+        self.assertIn("candidate repair", out["notes"])
+        commit.assert_called_once_with(t, 3)
+
+    def test_malformed_response_without_an_edit_still_needs_human(self):
+        t = ticket()
+        result = {"action": "needs_human", "contract_valid": False,
+                  "notes": "I am unsure", "tokens": 1, "usd": 0, "seconds": 1}
+        with mock.patch("orchestrator.backends.sandbox.workdir", return_value="wt"), \
+             mock.patch("orchestrator.backends.sandbox.working_tree_fingerprint",
+                        side_effect=["same", "same"]), \
+             mock.patch("orchestrator.backends.runners.run_recovery", return_value=result), \
+             mock.patch("orchestrator.backends.sandbox.save_transcript"), \
+             mock.patch("orchestrator.backends.sandbox.changed_files", return_value=[]):
+            out = backends.LiveBackend().recover(t)
+        self.assertFalse(out["resolved"])
+        self.assertEqual(out["action"], "needs_human")
 
 
 class ClaudeDiagnostics(unittest.TestCase):

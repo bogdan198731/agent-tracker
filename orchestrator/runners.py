@@ -131,6 +131,7 @@ def run_recovery(ticket: dict, worktree: str, issue: str) -> dict:
         acceptance=ticket.get("acceptance"),
     )
     return {**res, "action": agents_live.parse_recovery(res["text"]),
+            "contract_valid": agents_live.recovery_contract_valid(res["text"]),
             "notes": res["text"]}
 
 

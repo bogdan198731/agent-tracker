@@ -358,4 +358,6 @@ def run_recovery(ticket: dict, worktree: str, issue: str,
                                          "recovery-log")
     prompt = agents_live.recovery_prompt(ticket, issue) + _sandbox_verification_rule()
     res = run_codex(prompt, worktree, sandbox="workspace-write", model=model, log=log)
-    return {**res, "action": agents_live.parse_recovery(res["text"]), "notes": res["text"]}
+    return {**res, "action": agents_live.parse_recovery(res["text"]),
+            "contract_valid": agents_live.recovery_contract_valid(res["text"]),
+            "notes": res["text"]}

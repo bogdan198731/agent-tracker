@@ -95,9 +95,20 @@ class LiveBackend:
         wt = sandbox.workdir(ticket)
         attempt = ticket["execution"].get("attempt", 1)
         issue = ticket["execution"].get("recovery_issue") or "Unclassified failure"
+        before = sandbox.working_tree_fingerprint(ticket)
         res = runners.run_recovery(ticket, str(wt), issue)
         sandbox.save_transcript(ticket["id"], attempt, "recovery", res["notes"])
         action = res["action"]
+        notes = res["notes"]
+        changed_during_recovery = before != sandbox.working_tree_fingerprint(ticket)
+        if not res.get("contract_valid", True) and changed_during_recovery:
+            # Some headless agents still ask permission for a command they cannot run and
+            # omit the final marker after making a useful edit. Do not grant approval based
+            # on prose: classify the edit only as a candidate repair, then force it through
+            # setup, deterministic CI, and the independent reviewer below.
+            action = "repaired"
+            notes += ("\n\nHarness note: recovery changed the sandbox but omitted its final "
+                      "marker; treating the edit as a candidate repair and validating it.")
         resolved = action in ("repaired", "retry")
         setup_failures: list[str] = []
         if resolved:
@@ -106,7 +117,6 @@ class LiveBackend:
                 resolved, action = False, "needs_human"
             else:
                 sandbox.commit(ticket, attempt)
-        notes = res["notes"]
         if setup_failures:
             notes += "\n\nRecovery setup failed:\n" + "\n\n".join(setup_failures)
         return {"action": action, "resolved": resolved, "notes": notes,
