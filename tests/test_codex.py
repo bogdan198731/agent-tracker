@@ -99,7 +99,20 @@ class Provider(unittest.TestCase):
         self.assertIn("declare the correct runtime/dev dependency", prompt)
         self.assertIn("planner omitted them from the predicted file footprint", prompt)
         self.assertIn("Do not hand-edit generated lockfiles", prompt)
+        self.assertIn("Never repair `node_modules`", prompt)
+        self.assertIn("requesting package's manifest", prompt)
         self.assertIn(failure, prompt)
+
+    def test_worker_may_run_only_safe_deterministic_acceptance_commands(self):
+        ticket = {"acceptance": [
+            {"kind": "setup", "stage": "setup", "argv": ["npm", "install"]},
+            {"kind": "command", "stage": "verify", "argv": ["npm", "run", "test"]},
+            {"kind": "command", "stage": "verify", "run": "echo unsafe && whoami"},
+        ]}
+        tools = agents_live.worker_tools(ticket)
+        self.assertIn("Bash(npm run test*)", tools)
+        self.assertNotIn("Bash(npm install*)", tools)
+        self.assertNotIn("whoami", tools)
 
     def test_recovery_action_parser_fails_safe(self):
         self.assertEqual(agents_live.parse_recovery("RECOVERY: retry"), "retry")

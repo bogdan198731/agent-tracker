@@ -38,7 +38,7 @@ BACKEND = backends.select(LIVE)
 # (tick-by-tick behavior unchanged), a WIP-sized thread pool in live so disjoint
 # tickets build concurrently instead of one at a time.
 POOL = pool.select(LIVE, dispatcher.WIP_LIMIT)
-MAX_RECOVERY_CYCLES = max(0, int(os.environ.get("AGENT_TRACKER_RECOVERY_CYCLES", "2")))
+MAX_RECOVERY_CYCLES = max(0, int(os.environ.get("AGENT_TRACKER_RECOVERY_CYCLES", "3")))
 
 WAITING_ON_OTHERS = ["done", "abandoned", "escalated"]
 _HELD_NOTICES: set[tuple[str, str]] = set()

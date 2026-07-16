@@ -95,6 +95,11 @@ class LiveBackend:
         wt = sandbox.workdir(ticket)
         attempt = ticket["execution"].get("attempt", 1)
         issue = ticket["execution"].get("recovery_issue") or "Unclassified failure"
+        previous = ticket["execution"].get("recovery_notes")
+        if previous:
+            issue += ("\n\nPrevious recovery result did not produce a green build. Do not "
+                      "repeat it; use the fresh preflight to correct its diagnosis:\n" +
+                      previous[-3000:])
         try:
             preflight_green, preflight_failures = sandbox.run_acceptance(ticket, wt)
             if preflight_green:
@@ -120,6 +125,11 @@ class LiveBackend:
             action = "repaired"
             notes += ("\n\nHarness note: recovery changed the sandbox but omitted its final "
                       "marker; treating the edit as a candidate repair and validating it.")
+        elif action == "repaired" and not changed_during_recovery:
+            action = "retry"
+            notes += ("\n\nHarness note: no durable repository edit was detected. Changes "
+                      "inside ignored/generated paths do not count as a repair; verification "
+                      "will run, and a later recovery cycle will receive this history.")
         resolved = action in ("repaired", "retry")
         setup_failures: list[str] = []
         if resolved:

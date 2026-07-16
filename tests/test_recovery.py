@@ -131,6 +131,26 @@ class LiveBackend(unittest.TestCase):
         self.assertIn("Fresh deterministic recovery preflight: FAIL", issue)
         self.assertIn("phaser3spectorjs", issue)
 
+    def test_generated_only_edit_is_retry_not_a_claimed_repair(self):
+        t = ticket()
+        result = {"action": "repaired", "contract_valid": True,
+                  "notes": "edited node_modules\nRECOVERY: repaired",
+                  "tokens": 1, "usd": 0, "seconds": 1}
+        with mock.patch("orchestrator.backends.sandbox.workdir", return_value="wt"), \
+             mock.patch("orchestrator.backends.sandbox.run_acceptance",
+                        return_value=(False, ["missing module"])), \
+             mock.patch("orchestrator.backends.sandbox.working_tree_fingerprint",
+                        side_effect=["same", "same"]), \
+             mock.patch("orchestrator.backends.runners.run_recovery", return_value=result), \
+             mock.patch("orchestrator.backends.sandbox.save_transcript"), \
+             mock.patch("orchestrator.backends.sandbox.run_setup", return_value=(True, [])), \
+             mock.patch("orchestrator.backends.sandbox.commit"), \
+             mock.patch("orchestrator.backends.sandbox.changed_files", return_value=[]):
+            out = backends.LiveBackend().recover(t)
+        self.assertTrue(out["resolved"])
+        self.assertEqual(out["action"], "retry")
+        self.assertIn("ignored/generated paths", out["notes"])
+
 
 class ClaudeDiagnostics(unittest.TestCase):
     def test_structured_cli_failure_never_becomes_an_empty_error(self):

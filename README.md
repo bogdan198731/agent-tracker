@@ -242,7 +242,10 @@ and review gates. A malformed response with no edit still escalates safely.
 
 Before each pass, the harness runs the exact deterministic acceptance commands and gives
 their current output to the recovery agent; a builder crash can no longer hide the real
-test failure. The default limit is two repair/verify cycles so chained tooling failures can
+test failure. Failed-repair history is carried into the next pass, and edits confined to
+generated/ignored directories do not count as repairs. Workers may reproduce only the
+shell-inert deterministic check commands already authorized by ticket acceptance; setup
+and all final verification remain harness-owned. The default limit is three repair/verify cycles so chained tooling failures can
 be fixed while remaining bounded. Set `AGENT_TRACKER_RECOVERY_CYCLES=0` to disable it
 or choose another bounded value. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;
 when unset, recovery uses the ticket's assigned model. Recovery transcripts appear beside

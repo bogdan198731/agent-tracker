@@ -19,6 +19,28 @@ BUILDER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash(python -m unittest*)"
 REVIEWER_TOOLS = "Read,Glob,Grep"  # adversarial reviewer: look, don't touch
 
 
+def worker_tools(ticket: dict) -> str:
+    """Permit only deterministic checks already authorized by ticket acceptance.
+
+    The harness runs these commands regardless, so letting the worker reproduce them
+    adds no new command category. Arguments are restricted to shell-inert tokens before
+    adding a Claude Bash prefix permission; operator shell commands remain harness-only.
+    """
+    tools = [BUILDER_TOOLS]
+    safe_arg = re.compile(r"^[A-Za-z0-9_@%+=:./\\-]+$")
+    for item in ticket.get("acceptance", []):
+        stage = item.get("stage") or ("setup" if item.get("kind") == "setup" else "verify")
+        argv = item.get("argv")
+        if (stage != "verify" or not isinstance(argv, list) or not argv
+                or not all(isinstance(arg, str) and safe_arg.fullmatch(arg) for arg in argv)):
+            continue
+        command = " ".join(argv)
+        permission = f"Bash({command}*)"
+        if permission not in tools:
+            tools.append(permission)
+    return ",".join(tools)
+
+
 def _claude_argv() -> list[str]:
     exe = shutil.which("claude")
     if exe is None:
@@ -84,6 +106,9 @@ def builder_prompt(ticket: dict) -> str:
         "\n\n## Harness rules\n"
         "- You are in this ticket's sandbox worktree; work only here.\n"
         "- Make the acceptance checks pass. Do not commit — the harness commits.\n"
+        "- Run an exact acceptance command when your tools permit it; do not ask the "
+        "operator for permission. If a command is denied, do not repeatedly retry or seek "
+        "an alternate shell—the outer harness runs it authoritatively after you return.\n"
         "- Do not touch anything listed under non-goals.\n"
         "- Never edit CONTEXT.md — the fleet maintains it.\n"
         "- Stay inside this ticket's file footprint (the `files` list). Shared files "
@@ -197,6 +222,11 @@ def recovery_prompt(ticket: dict, issue: str) -> str:
         "- Do not hand-edit generated lockfiles. Edit the source manifest/configuration; the "
         "outer harness runs the declared setup command, refreshes generated dependency "
         "metadata, then runs the exact deterministic checks.\n"
+        "- Never repair `node_modules`, `.venv`, `vendor`, build output, caches, or other "
+        "ignored/generated directories directly; those edits are disposable and do not "
+        "count as a repository repair. For a missing transitive module, inspect the "
+        "requesting package's manifest for its expected version and declare the dependency "
+        "durably in this project's source manifest.\n"
         "- A transient runner restriction is `retry` only when no repository change is "
         "needed. A reproducible missing dependency or bad configuration is `repaired` after "
         "you make the repository change.\n"
@@ -234,7 +264,7 @@ def recovery_contract_valid(text: str) -> bool:
 
 def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
     return run_claude(
-        builder_prompt(ticket), cwd=worktree, allowed_tools=BUILDER_TOOLS,
+        builder_prompt(ticket), cwd=worktree, allowed_tools=worker_tools(ticket),
         model=model or os.environ.get("AGENT_TRACKER_BUILDER_MODEL"),
     )
 
@@ -252,7 +282,7 @@ def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = Non
 def run_recovery(ticket: dict, worktree: str, issue: str,
                  model: str | None = None) -> dict:
     result = run_claude(
-        recovery_prompt(ticket, issue), cwd=worktree, allowed_tools=BUILDER_TOOLS,
+        recovery_prompt(ticket, issue), cwd=worktree, allowed_tools=worker_tools(ticket),
         model=model or os.environ.get("AGENT_TRACKER_RECOVERY_MODEL"), max_turns=20,
     )
     return {**result, "action": parse_recovery(result["text"]),
