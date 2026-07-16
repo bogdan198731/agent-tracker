@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from orchestrator import codex_live, runners
+from orchestrator import agents_live, codex_live, runners
 
 STUB = '''import json, os, sys, time
 args = sys.argv[1:]
@@ -49,6 +49,31 @@ class Provider(unittest.TestCase):
         self.assertTrue(codex_live.retryable(codex_live.CodexTimeout("slow")))
         self.assertTrue(codex_live.retryable(codex_live.CodexError("429 rate limit")))
         self.assertFalse(codex_live.retryable(codex_live.CodexError("not logged in")))
+
+    def test_reviewer_must_inspect_the_worktree_and_cite_evidence(self):
+        ticket = {"id": "CX-1", "title": "header", "spec": {
+            "goal": "smooth-scroll links", "constraints": [], "non_goals": []}}
+        prompt = agents_live.reviewer_prompt(ticket, "diff --git a/header.ts b/header.ts")
+        self.assertIn("CURRENT working tree", prompt)
+        self.assertIn("Never infer absence", prompt)
+        self.assertIn("EVIDENCE: relative/path:line", prompt)
+
+    def test_speculative_review_cannot_block_a_passing_build(self):
+        review = ("Smooth scrolling is missing from this diff. If a global stylesheet "
+                  "already provides it, this is fine.\nVERDICT: changes")
+        self.assertEqual(agents_live.parse_verdict(review), "approve")
+
+    def test_concrete_review_with_file_evidence_can_block(self):
+        review = ("The handler accepts an empty token.\n"
+                  "EVIDENCE: src/auth/handler.py:41 - empty tokens bypass validation\n"
+                  "VERDICT: changes")
+        self.assertEqual(agents_live.parse_verdict(review), "changes")
+
+    def test_last_exact_verdict_wins(self):
+        review = ("The old response said:\nVERDICT: approve\n"
+                  "EVIDENCE: src/auth.py:8 - current branch bypasses authentication\n"
+                  "VERDICT: changes")
+        self.assertEqual(agents_live.parse_verdict(review), "changes")
 
 
 class ExecWrapper(unittest.TestCase):
@@ -134,6 +159,20 @@ class Dispatch(unittest.TestCase):
             res = runners.run_builder(ticket, "wt")
         m.assert_called_once()
         self.assertEqual(res["text"], "ok")
+
+    def test_codex_builder_defers_sandbox_blocked_checks_to_harness(self):
+        ticket = {"id": "CX-3", "title": "t",
+                  "spec": {"goal": "g", "constraints": [], "non_goals": [], "files": []},
+                  "acceptance": [{"kind": "command", "run": "npm run build"}],
+                  "execution": {"attempt": 1, "model": "codex"}}
+        with mock.patch("orchestrator.codex_live.run_codex",
+                        return_value={"text": "ok", "usd": 0.0, "tokens": 5,
+                                      "turns": 1, "is_error": False}) as run:
+            codex_live.run_builder(ticket, "wt")
+        prompt = run.call_args.args[0]
+        self.assertIn("outer Agent Tracker harness", prompt)
+        self.assertIn("spawn EPERM", prompt)
+        self.assertIn("stop retrying", prompt)
 
 
 if __name__ == "__main__":

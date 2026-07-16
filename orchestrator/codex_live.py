@@ -323,7 +323,18 @@ def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
     from . import agents_live, sandbox as ticket_sandbox
     log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
                                          "builder-log")
-    return run_codex(agents_live.builder_prompt(ticket), worktree,
+    prompt = agents_live.builder_prompt(ticket) + (
+        "\n\n## Codex sandbox verification rule\n"
+        "- The outer Agent Tracker harness runs setup and every acceptance command after "
+        "you return; its result is authoritative.\n"
+        "- You may run a relevant check once while developing. If it fails because the "
+        "sandbox cannot execute or spawn a process (for example `spawn EPERM`, permission "
+        "denied, operation not permitted, or a sandbox policy error), stop retrying it.\n"
+        "- Do not change worker counts, invoke lower-level compilers, start a browser or "
+        "server, or seek alternate execution paths for that environment failure. Inspect "
+        "the source, report that verification is deferred to the harness, and finish.\n"
+    )
+    return run_codex(prompt, worktree,
                      sandbox="workspace-write", model=model, log=log)
 
 

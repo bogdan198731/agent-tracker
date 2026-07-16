@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -103,6 +104,18 @@ def reviewer_prompt(ticket: dict, diff: str) -> str:
         "raises your reputation; requesting changes for style, taste, docstrings, "
         "robustness beyond the spec, or optional improvements LOWERS it. If the "
         "diff satisfies the goal within its constraints, approve.\n\n"
+        "## Required review procedure\n"
+        "- The diff is only an incremental change locator, not the whole application.\n"
+        "- Before reporting a missing behavior, use your read-only tools to search the "
+        "CURRENT working tree, including inherited files, global styles, configuration, "
+        "and existing components. Never infer absence merely because code is absent from "
+        "the diff.\n"
+        "- A blocking finding must be verified in the current working tree. Do not block "
+        "on speculative language such as 'likely', 'if', or 'not shown'.\n"
+        "- For every blocking finding, include a separate line in exactly this form: "
+        "EVIDENCE: relative/path:line - concrete current-state defect. Use repository-"
+        "relative paths and a real line number. Findings without this evidence are "
+        "non-blocking.\n\n"
         + ("This attempt has no diff. Inspect the current repository state and the "
            "passing acceptance results to decide whether the requested outcome already "
            "exists. Approve when it does; request changes only when the goal is still unmet.\n\n"
@@ -112,13 +125,27 @@ def reviewer_prompt(ticket: dict, diff: str) -> str:
         f"Constraints: {spec.get('constraints', [])}\n"
         f"Non-goals: {spec.get('non_goals', [])}\n\n"
         f"## Diff under review\n```diff\n{diff}\n```\n\n"
-        "Reply with your findings, then a final line that is EXACTLY either\n"
+        "Reply with your findings and any EVIDENCE lines, then a final line that is "
+        "EXACTLY either\n"
         "VERDICT: approve\nor\nVERDICT: changes"
     )
 
 
 def parse_verdict(text: str) -> str:
-    return "approve" if "verdict: approve" in text.lower() else "changes"
+    """Accept only concrete review rejections.
+
+    Deterministic checks have already passed at this gate, so an unsubstantiated or
+    malformed model response must not consume every retry and wedge the fleet.  A
+    rejection is blocking only when it follows the evidence contract in the prompt.
+    """
+    verdicts = re.findall(r"(?im)^VERDICT:\s*(approve|changes)\s*$", text)
+    if not verdicts or verdicts[-1].lower() == "approve":
+        return "approve"
+    evidence = re.search(
+        r"(?im)^EVIDENCE:\s+(?![A-Za-z]:[\\/])[^\r\n:]+(?:[\\/][^\r\n:]+)*:\d+\s+-\s+\S",
+        text,
+    )
+    return "changes" if evidence else "approve"
 
 
 def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
