@@ -70,6 +70,7 @@ create or replace function record_spend(
 declare
   v_budget jsonb;
   v_tokens bigint; v_usd numeric; v_seconds bigint;
+  v_budget_started_at timestamptz;
   v_over boolean;
 begin
   select budget into v_budget from tickets where id = p_ticket for update;
@@ -80,9 +81,20 @@ begin
   insert into spend_ledger (ticket_id, attempt, tokens, usd, wall_clock_seconds, role)
   values (p_ticket, p_attempt, p_tokens, p_usd, p_seconds, p_role);
 
-  select sum(tokens), sum(usd), sum(wall_clock_seconds)
+  -- Preserve lifetime spend for analytics while giving each explicitly
+  -- human-requeued run its own enforcement window.
+  select max(created_at) into v_budget_started_at
+  from events
+  where ticket_id = p_ticket
+    and kind = 'ticket.state_changed'
+    and payload ->> 'trigger' = 'human_resolved';
+
+  select coalesce(sum(tokens), 0), coalesce(sum(usd), 0),
+         coalesce(sum(wall_clock_seconds), 0)
   into v_tokens, v_usd, v_seconds
-  from spend_ledger where ticket_id = p_ticket;
+  from spend_ledger
+  where ticket_id = p_ticket
+    and (v_budget_started_at is null or recorded_at >= v_budget_started_at);
 
   v_over := v_tokens > (v_budget ->> 'tokens')::bigint
          or v_usd    > (v_budget ->> 'cost_usd_cap')::numeric

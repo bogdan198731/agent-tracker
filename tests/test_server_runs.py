@@ -120,6 +120,24 @@ class HttpErrors(unittest.TestCase):
             {"ok": False, "error": "goal is required"}, status=400)
 
 
+class RecoveryBudgetPolicy(unittest.TestCase):
+    def test_default_budget_covers_bounded_recovery_workflow(self):
+        self.assertGreaterEqual(server.BUDGET["tokens"], 8_000_000)
+        self.assertGreaterEqual(server.BUDGET["wall_clock_minutes"], 90)
+
+    def test_human_resolve_raises_every_binding_budget_dimension(self):
+        conn = mock.MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = {"id": "T-1", "spec": {}, "execution": {}}
+        with mock.patch.object(server.sandbox, "resumable", return_value=True):
+            server.resolve(conn, "T-1")
+        sql = "\n".join(str(call.args[0]) for call in cur.execute.call_args_list)
+        self.assertIn('"tokens":999999999', sql)
+        self.assertIn('"wall_clock_minutes":999999', sql)
+        self.assertIn('"cost_usd_cap":99999', sql)
+        conn.commit.assert_called_once_with()
+
+
 @unittest.skipUnless(server.os.name == "nt", "native folder dialog is Windows-only")
 class PickFolder(unittest.TestCase):
     def test_selected_path_comes_back(self):

@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover
     raise SystemExit('seeding needs: pip install "psycopg[binary]"')
 
 DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
-BUDGET = {"tokens": 2_000_000, "wall_clock_minutes": 45, "attempts": 3, "cost_usd_cap": 15}
+BUDGET = {"tokens": 8_000_000, "wall_clock_minutes": 90, "attempts": 3, "cost_usd_cap": 15}
 ACCEPTANCE = [{"kind": "test", "run": "true", "expect": "exit 0"},
               {"kind": "review", "approver": "agent:reviewer"}]
 

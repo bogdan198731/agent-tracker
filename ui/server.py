@@ -48,7 +48,10 @@ _SIM_POOL = orch.POOL                  # inline pool that pairs with the sim bac
 _LIVE_BACKEND = backends.LiveBackend()  # real agents, for the per-ticket Build live button
 _LIVE_POOL = pool.select(True, dispatcher.WIP_LIMIT)
 
-BUDGET = {"tokens": 2_000_000, "wall_clock_minutes": 45, "attempts": 3, "cost_usd_cap": 15}
+# Three bounded recovery cycles can legitimately involve several builder/reviewer
+# calls. These defaults cover that workflow while the paid-provider cap remains a
+# separate hard guard. Humans can still lower either dimension per ticket.
+BUDGET = {"tokens": 8_000_000, "wall_clock_minutes": 90, "attempts": 3, "cost_usd_cap": 15}
 ACCEPT = [{"kind": "test", "run": "true", "expect": "exit 0"},
           {"kind": "review", "approver": "agent:reviewer"}]
 
@@ -545,7 +548,8 @@ def resolve(conn, ticket_id: str) -> None:
             raise ValueError(f"no such ticket: {ticket_id}")
         resume = sandbox.resumable(ticket)
         cur.execute("""update tickets
-                       set budget = budget || '{"tokens":999999999,"cost_usd_cap":99999}'
+                       set budget = budget || '{"tokens":999999999,"wall_clock_minutes":999999,
+                                                "cost_usd_cap":99999}'
                        where id = %s""", (ticket_id,))
         cur.execute("insert into events (ticket_id, kind, actor) values (%s,'human.signoff','human:ui')",
                     (ticket_id,))
