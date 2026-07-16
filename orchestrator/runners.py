@@ -114,6 +114,26 @@ def run_reviewer(ticket: dict, worktree: str, diff: str) -> dict:
     return {**res, "verdict": agents_live.parse_verdict(res["text"]), "notes": res["text"]}
 
 
+def run_recovery(ticket: dict, worktree: str, issue: str) -> dict:
+    ex = ticket["execution"]
+    override = os.environ.get("AGENT_TRACKER_RECOVERY_MODEL")
+    model = override or ex.get("model") or os.environ.get("AGENT_TRACKER_BUILDER_MODEL")
+    if provider_of(model) == "claude":
+        return agents_live.run_recovery(ticket, worktree, issue, model=model)
+    if provider_of(model) == "codex":
+        from . import codex_live
+        return codex_live.run_recovery(ticket, worktree, issue, model=model)
+    ep = {} if override else (ex.get("endpoint") or {})
+    res = _openai_agent(
+        agents_live.recovery_prompt(ticket, issue), worktree, model,
+        read_only=False, max_turns=20, agent_id="recovery",
+        base=ep.get("base"), price=ep.get("price"), log=_live_log(ticket, "recovery"),
+        acceptance=ticket.get("acceptance"),
+    )
+    return {**res, "action": agents_live.parse_recovery(res["text"]),
+            "notes": res["text"]}
+
+
 # --- OpenAI-compatible agentic loop -------------------------------------------
 
 _EDIT_TOOLS = ("list_files", "read_file", "run_tests", "write_file")

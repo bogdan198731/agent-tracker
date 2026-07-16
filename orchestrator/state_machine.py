@@ -62,6 +62,8 @@ class Trigger(str, Enum):
     POST_MERGE_CHECKS_FAILED = "post_merge_checks_failed"
     POST_MERGE_CHECKS_EXHAUSTED = "post_merge_checks_exhausted"
     REBASE_CONFLICT = "rebase_conflict"
+    REBASE_CONFLICT_EXHAUSTED = "rebase_conflict_exhausted"
+    RECOVERY_COMPLETED = "recovery_completed"
     NEEDS_HUMAN = "needs_human"
     SANDBOX_FAILED = "sandbox_failed"
     BUDGET_EXHAUSTED = "budget_exhausted"
@@ -164,8 +166,8 @@ TRANSITIONS: tuple[Transition, ...] = (
         side_effects=("increment attempt", "append review notes to agent context"),
     ),
     Transition(
-        State.IN_REVIEW, State.ESCALATED, Trigger.REVIEW_FLAGGED, Actor.AGENT,
-        side_effects=("open escalation with reviewer's concern",),
+        State.IN_REVIEW, State.BLOCKED, Trigger.REVIEW_FLAGGED, Actor.AGENT,
+        side_effects=("freeze sandbox", "send rejection to recovery agent"),
     ),
     Transition(
         State.APPROVED, State.MERGING, Trigger.MERGE_STARTED, Actor.CI,
@@ -203,9 +205,14 @@ TRANSITIONS: tuple[Transition, ...] = (
         side_effects=("increment attempt", "append conflict details to agent context"),
     ),
     Transition(
-        State.IN_PROGRESS, State.ESCALATED, Trigger.NEEDS_HUMAN, Actor.AGENT,
+        State.MERGING, State.BLOCKED, Trigger.REBASE_CONFLICT_EXHAUSTED, Actor.CI,
+        forbids=("attempts_left",),
+        side_effects=("freeze conflicted sandbox", "send conflict to recovery agent"),
+    ),
+    Transition(
+        State.IN_PROGRESS, State.BLOCKED, Trigger.NEEDS_HUMAN, Actor.AGENT,
         requires=("concrete_question",),
-        side_effects=("freeze sandbox", "add to human queue"),
+        side_effects=("freeze sandbox", "send problem to recovery agent"),
     ),
     *(
         Transition(
@@ -213,6 +220,10 @@ TRANSITIONS: tuple[Transition, ...] = (
             side_effects=("write auto-triage note: what was tried, where it stalled",),
         )
         for s in sorted(ACTIVE, key=lambda s: s.value)
+    ),
+    Transition(
+        State.BLOCKED, State.VERIFYING, Trigger.RECOVERY_COMPLETED, Actor.AGENT,
+        side_effects=("run deterministic checks", "spawn independent reviewer if green"),
     ),
     Transition(
         State.BLOCKED, State.ESCALATED, Trigger.TRIAGE_ESCALATED, Actor.AGENT,

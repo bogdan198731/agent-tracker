@@ -49,7 +49,8 @@ class Legality(unittest.TestCase):
         # 14 single transitions + budget_exhausted from each of the 4 active states
         # + blocked handling (2) + escalated handling (2) - see design doc section 3 -
         # + sandbox_failed (queued -> blocked: prepare crashed, don't wedge the queue).
-        self.assertEqual(len(TRANSITIONS), 27)
+        # Recovery adds blocked -> verifying and an exhausted merge-conflict route.
+        self.assertEqual(len(TRANSITIONS), 29)
 
     def test_sandbox_failure_escapes_queued(self):
         res = apply(State.QUEUED, Trigger.SANDBOX_FAILED, Actor.SYSTEM, ALL_CLEAR)
@@ -116,6 +117,21 @@ class Guards(unittest.TestCase):
         exhausted = apply(State.IN_PROGRESS, Trigger.WORKER_FAILED_EXHAUSTED, Actor.SYSTEM,
                           GuardContext.all_clear(attempts_left=False))
         self.assertEqual(exhausted.new_state, State.BLOCKED)
+
+    def test_final_rejection_gets_recovery_before_human_escalation(self):
+        blocked = apply(State.IN_REVIEW, Trigger.REVIEW_FLAGGED, Actor.AGENT, ALL_CLEAR)
+        self.assertEqual(blocked.new_state, State.BLOCKED)
+        retry = apply(State.BLOCKED, Trigger.RECOVERY_COMPLETED, Actor.AGENT, ALL_CLEAR)
+        self.assertEqual(retry.new_state, State.VERIFYING)
+
+    def test_builder_human_request_gets_recovery_first(self):
+        blocked = apply(State.IN_PROGRESS, Trigger.NEEDS_HUMAN, Actor.AGENT, ALL_CLEAR)
+        self.assertEqual(blocked.new_state, State.BLOCKED)
+
+    def test_exhausted_merge_conflict_gets_recovery(self):
+        ctx = GuardContext.all_clear(attempts_left=False)
+        blocked = apply(State.MERGING, Trigger.REBASE_CONFLICT_EXHAUSTED, Actor.CI, ctx)
+        self.assertEqual(blocked.new_state, State.BLOCKED)
 
     def test_red_post_merge_retries_or_blocks_but_never_finishes(self):
         retry = apply(State.MERGING, Trigger.POST_MERGE_CHECKS_FAILED, Actor.CI,

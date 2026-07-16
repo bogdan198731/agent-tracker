@@ -96,8 +96,8 @@ the default, non-marketplace mode.)
 | `orchestrator/backends.py` | The pluggable seam: `SimBackend` (spec.sim hints, free) and `LiveBackend` (real Claude workers in a git worktree). The orchestrator loop is identical for both; `AGENT_TRACKER_LIVE=1` selects live. |
 | `orchestrator/sandbox.py` | All git plumbing for per-ticket worktree sandboxes on `toyrepo/` — shared by live.py and the live backend. |
 | `orchestrator/live.py` | **Standalone live mode**: one ticket end-to-end with a real Claude builder, no database (design step 2). Resets `toyrepo/` to `baseline` each run. |
-| `orchestrator/agents_live.py` | Claude builder/reviewer via `claude -p` (headless Claude Code CLI, uses your local login — no API key). |
-| `orchestrator/codex_live.py` | Codex builder/reviewer via `codex exec` (headless Codex CLI, uses your ChatGPT login — no API key). Model `codex` or `codex/<name>`; builder runs in Codex's `workspace-write` sandbox, reviewer `read-only`. |
+| `orchestrator/agents_live.py` | Claude builder/reviewer/recovery roles via `claude -p` (headless Claude Code CLI, uses your local login — no API key). |
+| `orchestrator/codex_live.py` | Codex builder/reviewer/recovery roles via `codex exec` (headless Codex CLI, uses your ChatGPT login — no API key). Model `codex` or `codex/<name>`; builder/recovery run in Codex's `workspace-write` sandbox, reviewer `read-only`. |
 | `orchestrator/runners.py` | Provider-agnostic dispatch: `claude-*` models use the CLI; any other model uses an OpenAI-compatible `/chat/completions` agentic loop (OpenAI, OpenRouter, Groq, local Ollama). Stdlib only. |
 | `orchestrator/seed_live.py` | Seeds one live-shaped ticket (TCK-201, implement `clamp()`) for the DB-driven live backend. |
 | `orchestrator/dispatcher.py` | Conflict-aware, WIP-limited dispatch (design §8.5): a pure `may_dispatch()` predicate shared by the DB loop, the demo, and the tests. |
@@ -106,7 +106,7 @@ the default, non-marketplace mode.)
 | `orchestrator/pool.py` | Async execution pool: runs the slow build/review/CI steps off the tick thread so disjoint tickets build concurrently. Inline in sim (unchanged), a WIP-sized thread pool in live. |
 | `orchestrator/calibrate.py` | Agent calibration: one fixed benchmark build through the real dispatch path, graded, with `true_cost` derived from the measured spend. |
 | `orchestrator/context.py` | Per-project `CONTEXT.md`: decisions, module map, gotchas, known issues — regenerated from the tracker after merges/escalations and injected into builder prompts. |
-| `orchestrator/migrate.py` | Idempotent migrations (`lint_rules`, `spend_ledger.role` + 6-arg `record_spend`) for DBs created before a schema addition. |
+| `orchestrator/migrate.py` | Idempotent migrations (`lint_rules`, spend roles, recovery transitions) for DBs created before a schema addition. |
 | `orchestrator/replay.py` | Workforce replay (design §8.6): replays a ticket corpus through the real state machine against two fleet configs and diffs the outcomes, with a rollout gate. |
 | `orchestrator/marketplace.py` | Marketplace dispatch (design §8.1): builders bid, the auctioneer awards by reputation-adjusted cost, reputation learns from actual-vs-bid. |
 | `orchestrator/seed_sched.py` / `seed_learn.py` / `seed_agents.py` / `seed_market.py` | Seeds proving §8.5, §8.4, and §8.1 in the DB. |
@@ -217,6 +217,22 @@ exceeded. A verified run completed in 1 attempt for $0.09.
 An empty diff is not automatically escalated: CI and the independent reviewer verify
 whether the requested outcome already exists. This makes integration and repeat tickets
 legitimate no-ops without weakening the deterministic gates.
+
+### Recovery agent before escalation
+
+Exhausted CI failures, final review rejections, builder crashes, post-merge failures, and
+persistent merge conflicts now enter a bounded recovery lane before reaching a human. The
+recovery agent inspects the preserved worktree plus the concrete failure evidence and
+returns one of `repaired`, `retry` (false rejection/environment-only failure), or
+`needs_human`. Resolved outcomes always go back through deterministic CI and an independent
+reviewer; the recovery agent cannot approve its own work. Ambiguous, irreversible,
+security-sensitive, over-budget, and still-failing cases escalate with the recovery report
+attached to the ticket.
+
+The default limit is one recovery pass. Set `AGENT_TRACKER_RECOVERY_CYCLES=0` to disable it
+or choose another bounded value. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;
+when unset, recovery uses the ticket's assigned model. Recovery transcripts appear beside
+builder and reviewer transcripts, and their usage is recorded with spend role `recovery`.
 
 ## Live mode from the database (both rails joined)
 

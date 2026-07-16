@@ -36,6 +36,12 @@ class SimBackend:
     def review(self, ticket: dict) -> dict:
         return {"verdict": workers.review(ticket), "notes": "", "usd": 0.0, "tokens": 0}
 
+    def recover(self, ticket: dict) -> dict:
+        action = ticket["spec"].get("sim", {}).get("recovery", "needs_human")
+        return {"action": action, "resolved": action in ("repaired", "retry"),
+                "notes": f"simulated recovery: {action}", "usd": 0.0, "tokens": 0,
+                "seconds": 0, "changed_files": []}
+
     def merge(self, ticket: dict) -> dict:
         return {"green": True, "failures": [], "rolled_back": False}
 
@@ -83,6 +89,32 @@ class LiveBackend:
         return {"verdict": rev["verdict"], "notes": rev["notes"],
                 "usd": rev["usd"], "tokens": rev["tokens"],
                 **{k: rev[k] for k in ("seconds", "queue_seconds", "token_usage") if k in rev}}
+
+    def recover(self, ticket: dict) -> dict:
+        """Give a separate agent one repair/adjudication pass in the frozen sandbox."""
+        wt = sandbox.workdir(ticket)
+        attempt = ticket["execution"].get("attempt", 1)
+        issue = ticket["execution"].get("recovery_issue") or "Unclassified failure"
+        res = runners.run_recovery(ticket, str(wt), issue)
+        sandbox.save_transcript(ticket["id"], attempt, "recovery", res["notes"])
+        action = res["action"]
+        resolved = action in ("repaired", "retry")
+        setup_failures: list[str] = []
+        if resolved:
+            setup_green, setup_failures = sandbox.run_setup(ticket, wt)
+            if not setup_green:
+                resolved, action = False, "needs_human"
+            else:
+                sandbox.commit(ticket, attempt)
+        notes = res["notes"]
+        if setup_failures:
+            notes += "\n\nRecovery setup failed:\n" + "\n\n".join(setup_failures)
+        return {"action": action, "resolved": resolved, "notes": notes,
+                "usd": res["usd"], "tokens": res["tokens"],
+                "changed_files": sandbox.changed_files(ticket),
+                **{k: res[k] for k in
+                   ("seconds", "queue_seconds", "token_usage", "model", "cli_version")
+                   if k in res}}
 
     def merge(self, ticket: dict) -> dict:
         return sandbox.integrate(ticket)

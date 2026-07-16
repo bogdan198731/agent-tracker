@@ -56,8 +56,15 @@ def run_claude(prompt: str, cwd: str, allowed_tools: str,
                            f"{proc.stderr.strip()[:500]}")
     data = json.loads(proc.stdout)
     if proc.returncode != 0 or data.get("is_error"):
+        detail = str(data.get("result") or data.get("error") or "").strip()
+        if not detail:
+            diagnostic = {k: data.get(k) for k in
+                          ("subtype", "api_error_status", "stop_reason", "terminal_reason",
+                           "permission_denials") if data.get(k) not in (None, "", [])}
+            detail = json.dumps(diagnostic, ensure_ascii=False) if diagnostic else ""
+        detail = detail or proc.stderr.strip() or "Claude returned no diagnostic"
         raise RuntimeError(f"claude failed (exit {proc.returncode}): "
-                           f"{(data.get('result') or proc.stderr).strip()[:500]}")
+                           f"{detail[:700]}")
     usage = data.get("usage") or {}
     return {
         "text": data.get("result", "") or "",
@@ -95,6 +102,7 @@ def builder_prompt(ticket: dict) -> str:
 def reviewer_prompt(ticket: dict, diff: str) -> str:
     spec = ticket["spec"]
     no_change = not diff.strip() or "no textual changes detected" in diff.lower()
+    recovery = (ticket.get("execution") or {}).get("recovery_notes")
     return (
         "You are the review gate in an agent-run issue tracker. A different agent "
         "wrote the diff below. The deterministic CI gate has ALREADY run the "
@@ -124,7 +132,9 @@ def reviewer_prompt(ticket: dict, diff: str) -> str:
         f"Goal: {spec.get('goal', '')}\n"
         f"Constraints: {spec.get('constraints', [])}\n"
         f"Non-goals: {spec.get('non_goals', [])}\n\n"
-        f"## Diff under review\n```diff\n{diff}\n```\n\n"
+        + ("## Recovery-agent report (independently verify; do not trust blindly)\n"
+           + recovery[-3000:] + "\n\n" if recovery else "")
+        + f"## Diff under review\n```diff\n{diff}\n```\n\n"
         "Reply with your findings and any EVIDENCE lines, then a final line that is "
         "EXACTLY either\n"
         "VERDICT: approve\nor\nVERDICT: changes"
@@ -148,6 +158,43 @@ def parse_verdict(text: str) -> str:
     return "changes" if evidence else "approve"
 
 
+def recovery_prompt(ticket: dict, issue: str) -> str:
+    """Give a bounded recovery agent the failing ticket and its concrete evidence."""
+    from . import context, sandbox, workers
+
+    prompt = workers.render_prompt(ticket) + (
+        "\n\n## Recovery assignment\n"
+        "You are the recovery agent, not the original builder or final reviewer. This "
+        "ticket is about to be escalated. You have ONE bounded pass to inspect the full "
+        "current working tree and the failure evidence below.\n\n"
+        f"### Failure evidence\n{issue[-5000:]}\n\n"
+        "Classify the failure and take only a safe, concrete action:\n"
+        "- If it is a real implementation defect you can resolve within the ticket's "
+        "scope, edit the existing sandbox and finish with `RECOVERY: repaired`.\n"
+        "- If the implementation already satisfies the goal, the rejection is false, "
+        "or an environment-only failure should be retried by the outer harness, make no "
+        "unnecessary code changes and finish with `RECOVERY: retry`.\n"
+        "- If requirements are ambiguous, credentials/external authority are missing, "
+        "the action is irreversible or security-sensitive, or no safe repair is clear, "
+        "finish with `RECOVERY: needs_human`.\n"
+        "Inspect inherited files and configuration before deciding. Preserve unrelated "
+        "work, never commit, never edit CONTEXT.md, and do not weaken tests or acceptance "
+        "checks. The harness will run deterministic verification and an independent "
+        "reviewer after any resolved outcome.\n\n"
+        "End with exactly one final line: `RECOVERY: repaired`, `RECOVERY: retry`, or "
+        "`RECOVERY: needs_human`."
+    )
+    ctx = context.for_prompt(sandbox.repo_for(ticket))
+    if ctx:
+        prompt += "\n\n## Project context\n" + ctx
+    return prompt
+
+
+def parse_recovery(text: str) -> str:
+    actions = re.findall(r"(?im)^RECOVERY:\s*(repaired|retry|needs_human)\s*$", text)
+    return actions[-1].lower() if actions else "needs_human"
+
+
 def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
     return run_claude(
         builder_prompt(ticket), cwd=worktree, allowed_tools=BUILDER_TOOLS,
@@ -163,3 +210,12 @@ def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = Non
         max_turns=15,
     )
     return {**result, "verdict": parse_verdict(result["text"]), "notes": result["text"]}
+
+
+def run_recovery(ticket: dict, worktree: str, issue: str,
+                 model: str | None = None) -> dict:
+    result = run_claude(
+        recovery_prompt(ticket, issue), cwd=worktree, allowed_tools=BUILDER_TOOLS,
+        model=model or os.environ.get("AGENT_TRACKER_RECOVERY_MODEL"), max_turns=20,
+    )
+    return {**result, "action": parse_recovery(result["text"]), "notes": result["text"]}

@@ -319,11 +319,8 @@ def health(force: bool = False, ttl: int = 60) -> dict:
         return dict(result)
 
 
-def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
-    from . import agents_live, sandbox as ticket_sandbox
-    log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
-                                         "builder-log")
-    prompt = agents_live.builder_prompt(ticket) + (
+def _sandbox_verification_rule() -> str:
+    return (
         "\n\n## Codex sandbox verification rule\n"
         "- The outer Agent Tracker harness runs setup and every acceptance command after "
         "you return; its result is authoritative.\n"
@@ -334,6 +331,13 @@ def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
         "server, or seek alternate execution paths for that environment failure. Inspect "
         "the source, report that verification is deferred to the harness, and finish.\n"
     )
+
+
+def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
+    from . import agents_live, sandbox as ticket_sandbox
+    log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
+                                         "builder-log")
+    prompt = agents_live.builder_prompt(ticket) + _sandbox_verification_rule()
     return run_codex(prompt, worktree,
                      sandbox="workspace-write", model=model, log=log)
 
@@ -345,3 +349,13 @@ def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = Non
     res = run_codex(agents_live.reviewer_prompt(ticket, diff), worktree,
                     sandbox="read-only", model=model, log=log)
     return {**res, "verdict": agents_live.parse_verdict(res["text"]), "notes": res["text"]}
+
+
+def run_recovery(ticket: dict, worktree: str, issue: str,
+                 model: str | None = None) -> dict:
+    from . import agents_live, sandbox as ticket_sandbox
+    log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
+                                         "recovery-log")
+    prompt = agents_live.recovery_prompt(ticket, issue) + _sandbox_verification_rule()
+    res = run_codex(prompt, worktree, sandbox="workspace-write", model=model, log=log)
+    return {**res, "action": agents_live.parse_recovery(res["text"]), "notes": res["text"]}

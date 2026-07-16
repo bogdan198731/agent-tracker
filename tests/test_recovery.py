@@ -1,0 +1,84 @@
+"""Bounded recovery-agent orchestration and backend behavior."""
+
+import json
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from orchestrator import agents_live, backends, orchestrator as orch
+
+
+def ticket(*, cycles=0):
+    return {
+        "id": "R-1", "title": "recover me", "state": "blocked",
+        "spec": {"goal": "g", "constraints": [], "non_goals": [], "files": []},
+        "acceptance": [], "budget": {"attempts": 3}, "risk": {},
+        "execution": {"attempt": 3, "feedback": [], "recovery_cycles": cycles,
+                      "recovery_issue": "reviewer rejected valid behavior"},
+    }
+
+
+class Orchestration(unittest.TestCase):
+    def test_resolved_recovery_returns_through_ci(self):
+        result = {"resolved": True, "action": "retry", "notes": "false rejection",
+                  "tokens": 0, "usd": 0, "changed_files": []}
+        with mock.patch.object(orch, "BACKEND", SimpleNamespace(live=False, recover=None)), \
+             mock.patch.object(orch, "_pump", return_value=("done", result)), \
+             mock.patch.object(orch, "transition") as transition:
+            self.assertEqual(orch.advance(object(), ticket()), 1)
+        args = transition.call_args.args
+        self.assertEqual(args[2:4], ("recovery_completed", "agent:recovery-1"))
+        execution = transition.call_args.args[4]["execution"]
+        self.assertEqual(execution["recovery_cycles"], 1)
+        self.assertIsNone(execution["recovery_issue"])
+
+    def test_unresolved_recovery_escalates(self):
+        result = {"resolved": False, "action": "needs_human", "notes": "ambiguous",
+                  "tokens": 0, "usd": 0, "changed_files": []}
+        with mock.patch.object(orch, "BACKEND", SimpleNamespace(live=False, recover=None)), \
+             mock.patch.object(orch, "_pump", return_value=("done", result)), \
+             mock.patch.object(orch, "transition") as transition:
+            orch.advance(object(), ticket())
+        self.assertEqual(transition.call_args.args[2:4],
+                         ("triage_escalated", "agent:recovery-1"))
+
+    def test_cycle_limit_escalates_without_running_another_agent(self):
+        with mock.patch.object(orch, "MAX_RECOVERY_CYCLES", 1), \
+             mock.patch.object(orch, "BACKEND", SimpleNamespace(live=False)), \
+             mock.patch.object(orch, "_pump") as pump, \
+             mock.patch.object(orch, "transition") as transition:
+            orch.advance(object(), ticket(cycles=1))
+        pump.assert_not_called()
+        self.assertEqual(transition.call_args.args[2], "triage_escalated")
+
+
+class LiveBackend(unittest.TestCase):
+    def test_repaired_work_is_committed_before_verification(self):
+        t = ticket()
+        result = {"action": "repaired", "notes": "fixed\nRECOVERY: repaired",
+                  "tokens": 10, "usd": 0.01, "seconds": 2}
+        with mock.patch("orchestrator.backends.sandbox.workdir", return_value="wt"), \
+             mock.patch("orchestrator.backends.runners.run_recovery", return_value=result), \
+             mock.patch("orchestrator.backends.sandbox.save_transcript"), \
+             mock.patch("orchestrator.backends.sandbox.run_setup", return_value=(True, [])), \
+             mock.patch("orchestrator.backends.sandbox.commit") as commit, \
+             mock.patch("orchestrator.backends.sandbox.changed_files", return_value=["x.py"]):
+            out = backends.LiveBackend().recover(t)
+        commit.assert_called_once_with(t, 3)
+        self.assertTrue(out["resolved"])
+        self.assertEqual(out["changed_files"], ["x.py"])
+
+
+class ClaudeDiagnostics(unittest.TestCase):
+    def test_structured_cli_failure_never_becomes_an_empty_error(self):
+        response = {"is_error": True, "subtype": "error_max_turns",
+                    "terminal_reason": "max_turns", "permission_denials": ["Bash(npm test)"]}
+        proc = mock.Mock(returncode=1, stdout=json.dumps(response), stderr="")
+        with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
+             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc):
+            with self.assertRaisesRegex(RuntimeError, "error_max_turns"):
+                agents_live.run_claude("work", ".", "Read")
+
+
+if __name__ == "__main__":
+    unittest.main()

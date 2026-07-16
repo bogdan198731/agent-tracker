@@ -29,7 +29,7 @@ create table if not exists lint_rules (
   created_at    timestamptz not null default now()
 );
 
--- spend attribution by role (builder | reviewer) for the cost analytics panel
+-- spend attribution by role (builder | reviewer | recovery) for analytics
 alter table spend_ledger add column if not exists role text not null default 'builder';
 
 -- sandbox prepare failures escape queued instead of wedging the fleet loop
@@ -43,6 +43,15 @@ insert into allowed_transitions (from_state, to_state, trigger_name, actor) valu
   ('in_progress', 'blocked', 'worker_failed_exhausted', 'system'),
   ('merging', 'in_progress', 'post_merge_checks_failed', 'ci'),
   ('merging', 'blocked', 'post_merge_checks_exhausted', 'ci')
+on conflict (from_state, trigger_name) do update
+set to_state = excluded.to_state, actor = excluded.actor;
+
+-- one bounded recovery-agent pass happens before a ticket reaches the human queue
+insert into allowed_transitions (from_state, to_state, trigger_name, actor) values
+  ('in_review', 'blocked', 'review_flagged', 'agent'),
+  ('in_progress', 'blocked', 'needs_human', 'agent'),
+  ('merging', 'blocked', 'rebase_conflict_exhausted', 'ci'),
+  ('blocked', 'verifying', 'recovery_completed', 'agent')
 on conflict (from_state, trigger_name) do update
 set to_state = excluded.to_state, actor = excluded.actor;
 
@@ -95,7 +104,7 @@ def main() -> None:
     with psycopg.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute(DDL)
         conn.commit()
-        print("migrations applied (lint_rules, spend_ledger.role + record_spend/6)")
+        print("migrations applied (lint rules, spend roles, recovery transitions)")
 
 
 if __name__ == "__main__":

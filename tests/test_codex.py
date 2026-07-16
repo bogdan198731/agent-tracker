@@ -75,6 +75,21 @@ class Provider(unittest.TestCase):
                   "VERDICT: changes")
         self.assertEqual(agents_live.parse_verdict(review), "changes")
 
+    def test_recovery_prompt_is_bounded_and_safe(self):
+        ticket = {"id": "CX-R", "title": "recover", "spec": {
+            "goal": "fix header", "constraints": [], "non_goals": [], "files": []},
+            "acceptance": [], "execution": {"attempt": 3}}
+        with mock.patch("orchestrator.context.for_prompt", return_value=""):
+            prompt = agents_live.recovery_prompt(ticket, "reviewer rejected smooth scroll")
+        self.assertIn("ONE bounded pass", prompt)
+        self.assertIn("RECOVERY: repaired", prompt)
+        self.assertIn("RECOVERY: needs_human", prompt)
+        self.assertIn("reviewer rejected smooth scroll", prompt)
+
+    def test_recovery_action_parser_fails_safe(self):
+        self.assertEqual(agents_live.parse_recovery("RECOVERY: retry"), "retry")
+        self.assertEqual(agents_live.parse_recovery("unclear response"), "needs_human")
+
 
 class ExecWrapper(unittest.TestCase):
     def setUp(self):
@@ -173,6 +188,19 @@ class Dispatch(unittest.TestCase):
         self.assertIn("outer Agent Tracker harness", prompt)
         self.assertIn("spawn EPERM", prompt)
         self.assertIn("stop retrying", prompt)
+
+    def test_codex_recovery_uses_write_sandbox_and_recovery_contract(self):
+        ticket = {"id": "CX-4", "title": "t",
+                  "spec": {"goal": "g", "constraints": [], "non_goals": [], "files": []},
+                  "acceptance": [], "execution": {"attempt": 3, "model": "codex"}}
+        result = {"text": "fixed\nRECOVERY: repaired", "usd": 0.0, "tokens": 5,
+                  "turns": 1, "is_error": False}
+        with mock.patch("orchestrator.context.for_prompt", return_value=""), \
+             mock.patch("orchestrator.codex_live.run_codex", return_value=result) as run:
+            out = codex_live.run_recovery(ticket, "wt", "broken")
+        self.assertEqual(out["action"], "repaired")
+        self.assertEqual(run.call_args.kwargs["sandbox"], "workspace-write")
+        self.assertIn("ONE bounded pass", run.call_args.args[0])
 
 
 if __name__ == "__main__":

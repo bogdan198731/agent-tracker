@@ -38,6 +38,7 @@ BACKEND = backends.select(LIVE)
 # (tick-by-tick behavior unchanged), a WIP-sized thread pool in live so disjoint
 # tickets build concurrently instead of one at a time.
 POOL = pool.select(LIVE, dispatcher.WIP_LIMIT)
+MAX_RECOVERY_CYCLES = max(0, int(os.environ.get("AGENT_TRACKER_RECOVERY_CYCLES", "1")))
 
 WAITING_ON_OTHERS = ["done", "abandoned", "escalated"]
 _HELD_NOTICES: set[tuple[str, str]] = set()
@@ -265,7 +266,8 @@ def advance(cur, t: dict) -> int:
         # stale review feedback no longer describes the requested attempt.
         transition(cur, tid, "worker_spawned", "system:orchestrator",
                    {"execution": {"attempt": attempt, "feedback": [],
-                                  "resume_sandbox": False}})
+                                  "resume_sandbox": False, "recovery_cycles": 0,
+                                  "recovery_issue": None, "recovery_notes": None}})
 
     elif state == "in_progress":
         phase, result = _pump(t, "build", BACKEND.build)
@@ -292,10 +294,13 @@ def advance(cur, t: dict) -> int:
                                }, "note": f"transient Codex failure; retrying: {result}"})
                 else:
                     transition(cur, tid, "worker_failed_exhausted", "system:orchestrator",
-                               {"note": f"Codex failed after {attempt} attempts: {result}"})
+                               {"execution": {"recovery_issue":
+                                              f"Builder failed after {attempt} attempts: {result}"},
+                                "note": f"Codex failed after {attempt} attempts: {result}"})
                 return 1
             transition(cur, tid, "needs_human", f"agent:{execution.get('assignee', 'builder')}",
-                       {"execution": {"resume_sandbox": True},
+                       {"execution": {"resume_sandbox": True,
+                                      "recovery_issue": f"Builder crashed: {result}"},
                         "note": f"builder crashed: {result}"})
             return 1
         print(f"  [{tid}] builder: {result['note']}")
@@ -324,7 +329,8 @@ def advance(cur, t: dict) -> int:
             return 0                      # CI suite still running (off-thread)
         if phase == "error":
             transition(cur, tid, "checks_failed_exhausted", "ci:local-runner",
-                       {"note": f"CI crashed: {result}"})
+                       {"execution": {"recovery_issue": f"CI crashed: {result}"},
+                        "note": f"CI crashed: {result}"})
             return 1
         green, failures = result
         if green:
@@ -337,7 +343,12 @@ def advance(cur, t: dict) -> int:
             transition(cur, tid, "checks_failed_retry", "ci:local-runner",
                        {"execution": payload})
         else:
-            transition(cur, tid, "checks_failed_exhausted", "ci:local-runner")
+            failure_text = "\n\n".join(failures)[-5000:]
+            transition(cur, tid, "checks_failed_exhausted", "ci:local-runner",
+                       {"execution": {"recovery_issue":
+                                      "Deterministic checks failed after all builder "
+                                      "attempts:\n" + failure_text},
+                        "note": "checks failed after max attempts"})
 
     elif state == "in_review":
         phase, rev = _pump(t, "review", BACKEND.review)
@@ -345,7 +356,8 @@ def advance(cur, t: dict) -> int:
             return 0                      # reviewer still reading the diff (off-thread)
         if phase == "error":
             transition(cur, tid, "review_flagged", "agent:reviewer-1",
-                       {"note": f"reviewer crashed: {rev}"})
+                       {"execution": {"recovery_issue": f"Reviewer crashed: {rev}"},
+                        "note": f"reviewer crashed: {rev}"})
             return 1
         if BACKEND.live:  # the reviewer is a real call — meter it against the budget too
             print(f"  [{tid}] reviewer: {rev['verdict']} (${rev['usd']:.2f})")
@@ -375,7 +387,9 @@ def advance(cur, t: dict) -> int:
                        {"execution": payload})
         else:
             transition(cur, tid, "review_flagged", "agent:reviewer-1",
-                       {"note": "review unresolved after max attempts"})
+                       {"execution": {"recovery_issue":
+                                      "Reviewer rejected the final attempt:\n" + notes[-5000:]},
+                        "note": "review unresolved after max attempts; recovery requested"})
 
     elif state == "approved":
         transition(cur, tid, "merge_started", "ci:merge-queue")
@@ -388,7 +402,7 @@ def advance(cur, t: dict) -> int:
             # a sibling merged first — the HARNESS merges main into the worktree
             # (agents edit files, they don't run git) and the builder resolves the
             # markers on the next attempt (design's rebase_conflict)
-            payload = {"attempt": attempt + 1}
+            payload: dict = {}
             if BACKEND.live:
                 try:
                     conflicted = _sandbox.reconcile(tid, _sandbox.repo_for(t))
@@ -403,9 +417,18 @@ def advance(cur, t: dict) -> int:
                            "it merged cleanly — re-run the tests and make sure everything "
                            "still passes.")
                         )
-                payload["feedback"] = _with_feedback(execution, note)
-            transition(cur, tid, "rebase_conflict", "ci:merge-queue",
-                       {"execution": payload})
+                if attempt < max_attempts:
+                    payload = {"attempt": attempt + 1,
+                               "feedback": _with_feedback(execution, note)}
+                else:
+                    payload = {"recovery_issue": note}
+            if attempt < max_attempts:
+                transition(cur, tid, "rebase_conflict", "ci:merge-queue",
+                           {"execution": payload})
+            else:
+                transition(cur, tid, "rebase_conflict_exhausted", "ci:merge-queue",
+                           {"execution": payload,
+                            "note": "merge conflict remained after max attempts; recovery requested"})
             return 1
         if not merge_result["green"]:
             failures = "\n".join(merge_result.get("failures") or [])[-3000:]
@@ -419,7 +442,9 @@ def advance(cur, t: dict) -> int:
                            }, "note": "post-merge checks failed; merge rolled back"})
             else:
                 transition(cur, tid, "post_merge_checks_exhausted", "ci:merge-queue",
-                           {"note": "post-merge checks failed; merge rolled back:\n" + failures})
+                           {"execution": {"recovery_issue":
+                                          "Post-merge checks failed after rollback:\n" + failures},
+                            "note": "post-merge checks failed; merge rolled back; recovery requested"})
             return 1
         transition(cur, tid, "merge_completed", "ci:merge-queue",
                    {"note": "post-merge checks green"})
@@ -433,9 +458,63 @@ def advance(cur, t: dict) -> int:
             context.refresh_for_ticket(cur, t)  # the project's CONTEXT.md learns the merge
 
     elif state == "blocked":
-        transition(cur, tid, "triage_escalated", "agent:triage-1")
+        issue = execution.get("recovery_issue")
+        cycles = int(execution.get("recovery_cycles") or 0)
+        if not issue or cycles >= MAX_RECOVERY_CYCLES:
+            reason = ("recovery cycle limit reached" if issue else
+                      "failure is not safely recoverable automatically")
+            transition(cur, tid, "triage_escalated", "agent:triage-1", {"note": reason})
+            if BACKEND.live:
+                context.refresh_for_ticket(cur, t)
+            return 1
+
+        phase, recovery = _pump(t, "recovery", BACKEND.recover)
+        if phase == "running":
+            return 0
+        if phase == "error":
+            transition(cur, tid, "triage_escalated", "agent:recovery-1",
+                       {"execution": {"recovery_cycles": cycles + 1,
+                                      "recovery_notes": str(recovery),
+                                      "resume_sandbox": True},
+                        "note": f"recovery agent crashed: {recovery}"})
+            if BACKEND.live:
+                context.refresh_for_ticket(cur, t)
+            return 1
+
         if BACKEND.live:
-            context.refresh_for_ticket(cur, t)  # open issue lands in the project's CONTEXT.md
+            cur.execute(
+                "select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int, 'recovery')",
+                (tid, attempt, recovery["tokens"], recovery["usd"],
+                 max(0, round(recovery.get("seconds", 0)))),
+            )
+            if cur.fetchone()["record_spend"]:
+                transition(cur, tid, "triage_escalated", "agent:recovery-1",
+                           {"execution": {"recovery_cycles": cycles + 1,
+                                          "recovery_notes": recovery["notes"],
+                                          "resume_sandbox": True},
+                            "note": "recovery agent exhausted the ticket budget"})
+                context.refresh_for_ticket(cur, t)
+                return 1
+
+        if recovery["resolved"]:
+            summary = (f"Recovery agent classified the problem as {recovery['action']}; "
+                       "deterministic checks and independent review must run again.\n" +
+                       recovery["notes"][-3000:])
+            transition(cur, tid, "recovery_completed", "agent:recovery-1",
+                       {"execution": {"recovery_cycles": cycles + 1,
+                                      "recovery_issue": None,
+                                      "recovery_notes": summary,
+                                      "feedback": _with_feedback(execution, summary),
+                                      "actual_files": recovery.get("changed_files", [])},
+                        "note": f"recovery {recovery['action']}; re-running verification"})
+        else:
+            transition(cur, tid, "triage_escalated", "agent:recovery-1",
+                       {"execution": {"recovery_cycles": cycles + 1,
+                                      "recovery_notes": recovery["notes"],
+                                      "resume_sandbox": True},
+                        "note": "recovery agent could not resolve the problem safely"})
+            if BACKEND.live:
+                context.refresh_for_ticket(cur, t)
 
     else:
         return 0
