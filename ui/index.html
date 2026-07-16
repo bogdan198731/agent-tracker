@@ -262,6 +262,7 @@
         </div>
         <select id="ep-stack" onchange="resetEpQs()" title="Auto-detect existing projects; select a type when the folder is new or empty">
           <option value="">auto-detect existing project</option>
+          <option value="planner">new project — planner decides stack</option>
           <option value="astro">new Astro project</option>
           <option value="angular">new Angular project</option>
           <option value="node">new Node project</option>
@@ -811,7 +812,7 @@ window.planEpic = async () => {
                                       body: JSON.stringify(body)});
   const j = await r.json().catch(()=>({error:"server error"}));
   if(j.ok){ msg.className="msg ok";
-            msg.textContent = "planned "+j.epic+" → "+j.tickets.length+" tickets: "+j.tickets.join(", ");
+            msg.textContent = "planned "+j.epic+(j.stack?" as "+j.stack:"")+" → "+j.tickets.length+" tickets: "+j.tickets.join(", ");
             g("ep-goal").value=""; g("ep-repo").value=""; g("ep-stack").value="";
             g("ep-git").checked=false;
             resetEpQs(); tickPoll(); }

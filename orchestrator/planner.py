@@ -20,6 +20,7 @@ from pathlib import Path
 from orchestrator import projects
 
 DIFFICULTIES = {"easy", "medium", "hard"}
+PLANNER_STACK = "planner"
 
 
 def _norm(s: str) -> str:
@@ -58,6 +59,44 @@ def parse_questions(text: str) -> list[dict]:
 
 def interview(goal: str, propose_fn, max_questions: int = 5) -> list[dict]:
     return parse_questions(propose_fn(interview_prompt(goal, max_questions)))
+
+
+def stack_prompt(goal: str, answers: list[dict] | None = None) -> str:
+    """Ask the planning agent to select the bootstrap profile for an empty repo."""
+    decided = "\n".join(f"- {a['q']}: {a['a']}" for a in (answers or [])
+                        if (a.get("a") or "").strip())
+    stacks = ", ".join(sorted(projects.KNOWN_STACKS))
+    return (
+        "You are choosing the implementation stack for a brand-new project in an "
+        "agent-run issue tracker. Select the best supported stack for the requested "
+        "outcome and any binding human decisions. Browser games and general "
+        "TypeScript/JavaScript applications normally use node unless the goal "
+        "specifically calls for Angular or Astro.\n\n"
+        f"## Epic\n{goal}\n"
+        + (f"\n## Human decisions (binding)\n{decided}\n" if decided else "")
+        + f"\nSupported stacks: {stacks}.\n"
+        'Return ONLY one JSON object: {"stack":"one supported stack",'
+        '"reason":"one short sentence"}.'
+    )
+
+
+def parse_stack_decision(text: str) -> str:
+    """Parse and validate the planner's new-project stack decision."""
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise ValueError("planner did not return a stack decision object")
+    data = json.loads(m.group(0))
+    stack = _norm(data.get("stack")) if isinstance(data, dict) else ""
+    if stack not in projects.KNOWN_STACKS:
+        raise ValueError(
+            f"planner selected unsupported project stack {stack or '(empty)'}; "
+            f"choose one of: {', '.join(sorted(projects.KNOWN_STACKS))}"
+        )
+    return stack
+
+
+def choose_stack(goal: str, answers: list[dict] | None, propose_fn) -> str:
+    return parse_stack_decision(propose_fn(stack_prompt(goal, answers)))
 
 
 def decomposition_prompt(goal: str, repo: str | None = None, max_tickets: int = 6,
@@ -160,7 +199,12 @@ def plan(epic_id: str, goal: str, propose_fn, repo: str | None = None,
          stack_hint: str | None = None) -> list[dict]:
     """Ask the model to decompose the epic (honoring any interview answers), then
     validate + link the tickets."""
-    hint = stack_hint or projects.hint_from_answers(answers)
+    if stack_hint == PLANNER_STACK:
+        if not repo:
+            raise ValueError("planner-selected new projects require a target folder")
+        hint = choose_stack(goal, answers, propose_fn)
+    else:
+        hint = stack_hint or projects.hint_from_answers(answers)
     profile = projects.detect(repo, hint) if repo else None
     text = propose_fn(decomposition_prompt(goal, repo, max_tickets, answers, profile))
     return build_tickets(epic_id, parse_plan(text), repo, profile)

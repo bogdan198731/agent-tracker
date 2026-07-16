@@ -116,10 +116,14 @@ def snapshot(conn) -> dict:
 DIFFICULTIES = {"easy", "medium", "hard"}
 
 
-def _stack_choice(value) -> str | None:
+def _stack_choice(value, *, allow_planner: bool = False) -> str | None:
     stack = str(value or "").strip().lower()
     if not stack:
         return None
+    if stack == planner.PLANNER_STACK:
+        if allow_planner:
+            return stack
+        raise ValueError("planner-selected stacks are available only when planning an epic")
     if stack not in projects.KNOWN_STACKS:
         raise ValueError(f"unsupported project type: {stack}")
     return stack
@@ -394,7 +398,7 @@ def plan_epic(conn, data: dict) -> dict:
                for a in (data.get("answers") or [])
                if (a.get("q") or "").strip() and (a.get("a") or "").strip()]
     repo = (data.get("repo") or "").strip() or None
-    stack_choice = _stack_choice(data.get("stack"))
+    stack_choice = _stack_choice(data.get("stack"), allow_planner=True)
     if repo:
         p = Path(repo)
         if p.exists() and not p.is_dir():
@@ -413,13 +417,14 @@ def plan_epic(conn, data: dict) -> dict:
                            stack_choice)
     if not tickets:
         raise ValueError("the planner produced no tickets")
+    resolved_stack = (tickets[0].get("spec") or {}).get("stack")
 
     with conn.cursor() as cur:
         espec = {"goal": goal}
         if repo:
             espec["repo"] = repo
-            if stack_choice:
-                espec["stack"] = stack_choice
+            if resolved_stack:
+                espec["stack"] = resolved_stack
         if answers:            # the interview's decisions travel with the epic
             espec["decisions"] = answers
         cur.execute(
@@ -443,7 +448,8 @@ def plan_epic(conn, data: dict) -> dict:
     if repo:  # seed the project's CONTEXT.md so the first builder already knows the decisions
         with conn.cursor(row_factory=dict_row) as cur:
             context.refresh_for_ticket(cur, {"id": epic_id, "spec": espec})
-    return {"epic": epic_id, "tickets": [t["id"] for t in tickets]}
+    return {"epic": epic_id, "tickets": [t["id"] for t in tickets],
+            "stack": resolved_stack}
 
 
 def epic_detail(conn, epic_id: str) -> dict:

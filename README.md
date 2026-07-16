@@ -48,8 +48,10 @@ The folder must be an existing, detectable project (Python, Node, Astro, Angular
 Gradle, Rust, or Go), or contain an explicit `.agent-tracker.json` based on
 `.agent-tracker.example.json`. Its real package scripts/toolchain become the setup and
 acceptance gates; a planning answer that says Angular cannot silently target an Astro
-repo. For a new or empty folder, choose **new Astro/Angular/Node/etc.** in the project-type
-selector; the planner creates an initial scaffold ticket and makes feature tickets wait
+repo. For a new or empty folder, choose **new project — planner decides stack** or select
+**new Astro/Angular/Node/etc.** explicitly. In planner-decides mode, the planning agent
+selects a supported stack from the goal and binding interview answers; the harness then
+validates that choice, creates an initial scaffold ticket, and makes feature tickets wait
 for it. A **git repo** builds in an
 isolated worktree on a `tickets/<id>` branch and merges back (full isolation + history); a
 **plain project folder** is edited **in place** — no `.git`
@@ -332,11 +334,12 @@ planning record (excluded from the build loop); its children flow through the fl
 the conflict-aware dispatcher parallelizes the independent ones and serializes the
 dependents via `blocked_by`.
 
-Use the **Plan an epic** panel in the UI, or `POST /api/epic {goal, repo?, git_init?,
+Use the **Plan an epic** panel in the UI, or `POST /api/epic {goal, repo?, stack?, git_init?,
 max_tickets?, answers?}`. The decomposition is one LLM call (`runners.run_planner` —
 Claude CLI for `claude-*`, else any OpenAI-compatible endpoint via
 `AGENT_TRACKER_PLANNER_MODEL`); the insertion/validation is a pure function
-(`orchestrator/planner.py`), so it's tested without a model.
+(`orchestrator/planner.py`), so it's tested without a model. Setting `stack` to `planner`
+for a new folder adds one bounded planner call that selects the stack before decomposition.
 
 Planning starts with an **interview**: clicking *Decompose & plan* first asks the planner
 what the epic leaves undecided (`POST /api/epic/questions`) — language/runtime, whether a

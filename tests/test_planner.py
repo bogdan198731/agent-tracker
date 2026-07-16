@@ -141,6 +141,50 @@ class Interview(unittest.TestCase):
             self.assertIn("Stack: astro", seen["prompt"])
 
 
+class PlannerStackSelection(unittest.TestCase):
+    def test_parses_supported_stack_from_fenced_response(self):
+        self.assertEqual(
+            planner.parse_stack_decision('```json\n{"stack":"node","reason":"browser game"}\n```'),
+            "node",
+        )
+
+    def test_rejects_unsupported_stack(self):
+        with self.assertRaisesRegex(ValueError, "unsupported project stack"):
+            planner.parse_stack_decision('{"stack":"dotnet","reason":"x"}')
+
+    def test_new_project_can_let_planner_choose_stack(self):
+        with tempfile.TemporaryDirectory() as td:
+            replies = iter([
+                '{"stack":"node","reason":"TypeScript browser game"}',
+                json.dumps([
+                    {"title": "scaffold", "goal": "create the Node scaffold",
+                     "files": ["package.json", "src/index.ts"], "blocked_by": []},
+                    {"title": "game", "goal": "implement the game",
+                     "files": ["src/game.ts"], "blocked_by": ["scaffold"]},
+                ]),
+            ])
+            prompts = []
+
+            def propose(prompt):
+                prompts.append(prompt)
+                return next(replies)
+
+            tickets = planner.plan("AUTO-1", "build a browser Snake game", propose,
+                                   repo=td, stack_hint=planner.PLANNER_STACK)
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("choosing the implementation stack", prompts[0])
+            self.assertEqual(tickets[0]["spec"]["stack"], "node")
+            self.assertEqual([x["run"] for x in tickets[0]["acceptance"]
+                              if x.get("stage") == "verify"],
+                             ["npm run test", "npm run build"])
+            self.assertEqual(tickets[1]["blocked_by"], ["AUTO-1-1"])
+
+    def test_planner_selected_stack_requires_target_folder(self):
+        with self.assertRaisesRegex(ValueError, "require a target folder"):
+            planner.plan("AUTO-2", "build x", lambda _: '{}',
+                         stack_hint=planner.PLANNER_STACK)
+
+
 class PlanEndToEnd(unittest.TestCase):
     def test_plan_uses_the_injected_proposer(self):
         seen = {}

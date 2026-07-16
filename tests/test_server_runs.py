@@ -152,6 +152,18 @@ class TicketDetailRefresh(unittest.TestCase):
                       html)
 
 
+class PlannerSelectedProject(unittest.TestCase):
+    def test_planner_stack_option_is_epic_only(self):
+        self.assertEqual(server._stack_choice("planner", allow_planner=True), "planner")
+        with self.assertRaisesRegex(ValueError, "only when planning an epic"):
+            server._stack_choice("planner")
+
+    def test_epic_form_exposes_planner_selected_new_project(self):
+        html = server.INDEX_PATH.read_text(encoding="utf-8")
+        self.assertIn('<option value="planner">new project — planner decides stack</option>',
+                      html)
+
+
 @unittest.skipUnless(server.os.name == "nt", "native folder dialog is Windows-only")
 class PickFolder(unittest.TestCase):
     def test_selected_path_comes_back(self):
