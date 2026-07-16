@@ -544,7 +544,7 @@ async function tickPoll(){
 
 window.openTicket = async id => {
   openDetailId = id; openEpicId = null;
-  renderDetail(await api("/api/ticket/detail?id="+encodeURIComponent(id)));
+  renderDetail(await api("/api/ticket/detail?id="+encodeURIComponent(id)), false);
   $("#modal").classList.add("show");
 };
 window.openEpic = async id => {
@@ -555,9 +555,20 @@ window.openEpic = async id => {
 window.closeTicket = () => { openDetailId = null; openEpicId = null; $("#modal").classList.remove("show"); };
 document.addEventListener("keydown", e => { if(e.key==="Escape") closeTicket(); });
 
-function renderDetail(d){
+function renderDetail(d, preserveScroll=true){
   if(!d || d.error){ $("#modal-body").innerHTML = `<div class="empty">${esc((d&&d.error)||"error")}</div>`; return; }
-  const openKeys = new Set([...document.querySelectorAll("#modal-body details[open] summary")].map(x=>x.textContent));
+  const modal = $("#modal");
+  const keepModalScroll = preserveScroll ? modal.scrollTop : 0;
+  const oldTimeline = document.querySelector("#modal-body .mtl");
+  const keepTimelineScroll = preserveScroll && oldTimeline ? oldTimeline.scrollTop : 0;
+  const detailState = new Map([...document.querySelectorAll("#modal-body details")].map(x=>{
+    const pre = x.querySelector("pre");
+    return [x.querySelector("summary").textContent, {
+      open: x.open,
+      scrollTop: pre ? pre.scrollTop : 0,
+      followTail: !!(pre && x.open && pre.scrollHeight-pre.scrollTop-pre.clientHeight < 24)
+    }];
+  }));
   const t = d.ticket, sp = t.spec||{}, ex = t.execution||{}, spend = d.spend||{cap:0,total:0,rows:[]};
   const meta = [];
   if(ex.assignee) meta.push("by "+esc(ex.assignee));
@@ -640,14 +651,25 @@ function renderDetail(d){
     <h3>Transcripts</h3>${transcripts}
     ${kb?`<h3>Learned</h3><div class="mrow">${kb}</div>`:""}`;
   document.querySelectorAll("#modal-body details").forEach(x=>{
-    if(openKeys.has(x.querySelector("summary").textContent)) x.open = true; });
+    const state = detailState.get(x.querySelector("summary").textContent);
+    if(state?.open) x.open = true;
+    const pre = x.querySelector("pre");
+    if(pre && state) pre.scrollTop = state.scrollTop;
+  });
   if(d.building)  // tail -f the play-by-play while an agent is working
     document.querySelectorAll("#modal-body details").forEach(x=>{
       if(x.querySelector("summary").textContent.includes("-log")){
+        const state = detailState.get(x.querySelector("summary").textContent);
         x.open = true;
         const pre = x.querySelector("pre");
-        if(pre) pre.scrollTop = pre.scrollHeight;
+        if(pre){
+          if(!state || !state.open || state.followTail) pre.scrollTop = pre.scrollHeight;
+          else pre.scrollTop = state.scrollTop;
+        }
       }});
+  const renderedTimeline = document.querySelector("#modal-body .mtl");
+  if(renderedTimeline) renderedTimeline.scrollTop = keepTimelineScroll;
+  modal.scrollTop = keepModalScroll;
 }
 function renderEpicGraph(d){
   if(!d || d.error){ $("#modal-body").innerHTML = `<div class="empty">${esc((d&&d.error)||"error")}</div>`; return; }

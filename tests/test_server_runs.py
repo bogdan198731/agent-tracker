@@ -138,6 +138,20 @@ class RecoveryBudgetPolicy(unittest.TestCase):
         conn.commit.assert_called_once_with()
 
 
+class TicketDetailRefresh(unittest.TestCase):
+    def test_poll_refresh_preserves_ticket_and_transcript_scroll(self):
+        html = server.INDEX_PATH.read_text(encoding="utf-8")
+        self.assertIn("const keepModalScroll = preserveScroll ? modal.scrollTop : 0", html)
+        self.assertIn("modal.scrollTop = keepModalScroll", html)
+        self.assertIn("scrollTop: pre ? pre.scrollTop : 0", html)
+        self.assertIn("else pre.scrollTop = state.scrollTop", html)
+
+    def test_opening_another_ticket_starts_at_the_top(self):
+        html = server.INDEX_PATH.read_text(encoding="utf-8")
+        self.assertIn('renderDetail(await api("/api/ticket/detail?id="+encodeURIComponent(id)), false)',
+                      html)
+
+
 @unittest.skipUnless(server.os.name == "nt", "native folder dialog is Windows-only")
 class PickFolder(unittest.TestCase):
     def test_selected_path_comes_back(self):
