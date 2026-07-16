@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from orchestrator import runners
 from tests.mock_openai import MockOpenAI
@@ -37,6 +38,44 @@ class Dispatch(unittest.TestCase):
     def test_other_models_route_to_openai(self):
         self.assertEqual(runners.provider_of("gpt-4o"), "openai")
         self.assertEqual(runners.provider_of("ollama/qwen2.5-coder"), "openai")
+
+    def test_claude_quota_failure_falls_back_to_codex_reviewer(self):
+        result = {"verdict": "approve", "notes": "ok", "tokens": 1, "usd": 0}
+        with mock.patch.dict(os.environ, {"AGENT_TRACKER_FALLBACK_MODEL": "codex",
+                                          "AGENT_TRACKER_REVIEWER_MODEL": ""}), \
+             mock.patch("orchestrator.agents_live.run_reviewer",
+                        side_effect=RuntimeError("You're out of extra usage; resets 6:30pm")), \
+             mock.patch("orchestrator.codex_live.run_reviewer",
+                        return_value=result) as fallback:
+            out = runners.run_reviewer(TICKET, "wt", "diff")
+        self.assertEqual(out["verdict"], "approve")
+        self.assertEqual(fallback.call_args.kwargs["model"], "codex")
+
+    def test_non_capacity_claude_failure_does_not_switch_provider(self):
+        with mock.patch.dict(os.environ, {"AGENT_TRACKER_REVIEWER_MODEL": ""}), \
+             mock.patch("orchestrator.agents_live.run_reviewer",
+                        side_effect=RuntimeError("invalid repository")), \
+             mock.patch("orchestrator.codex_live.run_reviewer") as fallback:
+            with self.assertRaisesRegex(RuntimeError, "invalid repository"):
+                runners.run_reviewer(TICKET, "wt", "diff")
+        fallback.assert_not_called()
+
+    def test_claude_quota_failure_falls_back_for_builder_and_recovery(self):
+        ticket = {**TICKET, "execution": {"model": "claude-haiku", "attempt": 1}}
+        error = RuntimeError("usage limit reached; resets 6:30pm")
+        builder_result = {"text": "built", "tokens": 1, "usd": 0}
+        recovery_result = {"action": "retry", "notes": "ok", "tokens": 1, "usd": 0}
+        with mock.patch.dict(os.environ, {"AGENT_TRACKER_FALLBACK_MODEL": "codex"}), \
+             mock.patch("orchestrator.agents_live.run_builder", side_effect=error), \
+             mock.patch("orchestrator.codex_live.run_builder",
+                        return_value=builder_result) as builder, \
+             mock.patch("orchestrator.agents_live.run_recovery", side_effect=error), \
+             mock.patch("orchestrator.codex_live.run_recovery",
+                        return_value=recovery_result) as recovery:
+            self.assertEqual(runners.run_builder(ticket, "wt")["text"], "built")
+            self.assertEqual(runners.run_recovery(ticket, "wt", "broken")["action"], "retry")
+        self.assertEqual(builder.call_args.kwargs["model"], "codex")
+        self.assertEqual(recovery.call_args.kwargs["model"], "codex")
 
 
 class PathSafety(unittest.TestCase):

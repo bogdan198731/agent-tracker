@@ -55,6 +55,38 @@ def _resolve_key(agent_id: str | None) -> str | None:
     return OPENAI_KEY  # global fallback (AGENT_TRACKER_OPENAI_KEY / OPENAI_API_KEY)
 
 
+def _claude_capacity_failure(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in (
+        "out of extra usage", "usage limit", "rate limit", "rate_limit",
+        "overloaded", "capacity", "resets ",
+    ))
+
+
+def _codex_fallback_model(exc: Exception) -> str | None:
+    """Select Codex only for temporary Claude capacity failures.
+
+    Set AGENT_TRACKER_FALLBACK_MODEL to an empty string to disable, or to a
+    codex/<model> value to pin a particular Codex model.
+    """
+    if not _claude_capacity_failure(exc):
+        return None
+    model = os.environ.get("AGENT_TRACKER_FALLBACK_MODEL", "codex").strip()
+    return model if model and provider_of(model) == "codex" else None
+
+
+def _fallback_or_raise(exc: Exception, call):
+    model = _codex_fallback_model(exc)
+    if model is None:
+        raise exc
+    try:
+        return call(model)
+    except Exception as fallback_exc:
+        raise RuntimeError(
+            f"Claude capacity failure: {exc}; Codex fallback also failed: {fallback_exc}"
+        ) from fallback_exc
+
+
 # --- dispatch -----------------------------------------------------------------
 
 def _live_log(ticket: dict, role: str):
@@ -70,7 +102,13 @@ def run_builder(ticket: dict, worktree: str) -> dict:
     ex = ticket["execution"]
     model = ex.get("model") or os.environ.get("AGENT_TRACKER_BUILDER_MODEL")
     if provider_of(model) == "claude":
-        return agents_live.run_builder(ticket, worktree, model=model)
+        try:
+            return agents_live.run_builder(ticket, worktree, model=model)
+        except Exception as exc:
+            from . import codex_live
+            return _fallback_or_raise(
+                exc, lambda fallback: codex_live.run_builder(
+                    ticket, worktree, model=fallback))
     if provider_of(model) == "codex":
         from . import codex_live
         return codex_live.run_builder(ticket, worktree, model=model)
@@ -102,7 +140,13 @@ def run_planner(prompt: str) -> str:
 def run_reviewer(ticket: dict, worktree: str, diff: str) -> dict:
     model = os.environ.get("AGENT_TRACKER_REVIEWER_MODEL")
     if provider_of(model) == "claude":
-        return agents_live.run_reviewer(ticket, worktree, diff, model=model)
+        try:
+            return agents_live.run_reviewer(ticket, worktree, diff, model=model)
+        except Exception as exc:
+            from . import codex_live
+            return _fallback_or_raise(
+                exc, lambda fallback: codex_live.run_reviewer(
+                    ticket, worktree, diff, model=fallback))
     if provider_of(model) == "codex":
         from . import codex_live
         return codex_live.run_reviewer(ticket, worktree, diff, model=model)
@@ -119,7 +163,13 @@ def run_recovery(ticket: dict, worktree: str, issue: str) -> dict:
     override = os.environ.get("AGENT_TRACKER_RECOVERY_MODEL")
     model = override or ex.get("model") or os.environ.get("AGENT_TRACKER_BUILDER_MODEL")
     if provider_of(model) == "claude":
-        return agents_live.run_recovery(ticket, worktree, issue, model=model)
+        try:
+            return agents_live.run_recovery(ticket, worktree, issue, model=model)
+        except Exception as exc:
+            from . import codex_live
+            return _fallback_or_raise(
+                exc, lambda fallback: codex_live.run_recovery(
+                    ticket, worktree, issue, model=fallback))
     if provider_of(model) == "codex":
         from . import codex_live
         return codex_live.run_recovery(ticket, worktree, issue, model=model)

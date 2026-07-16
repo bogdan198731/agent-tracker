@@ -250,6 +250,9 @@ be fixed while remaining bounded. Set `AGENT_TRACKER_RECOVERY_CYCLES=0` to disab
 or choose another bounded value. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;
 when unset, recovery uses the ticket's assigned model. Recovery transcripts appear beside
 builder and reviewer transcripts, and their usage is recorded with spend role `recovery`.
+If Claude reports a temporary usage/rate/capacity limit, builder, reviewer, and recovery
+roles automatically fail over to the locally authenticated Codex CLI. Set
+`AGENT_TRACKER_FALLBACK_MODEL=` to disable this or `codex/<model>` to pin the fallback.
 
 ## Live mode from the database (both rails joined)
 
