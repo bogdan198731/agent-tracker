@@ -229,6 +229,14 @@ reviewer; the recovery agent cannot approve its own work. Ambiguous, irreversibl
 security-sensitive, over-budget, and still-failing cases escalate with the recovery report
 attached to the ticket.
 
+Reproducible tooling failures are explicitly recoverable. This includes missing declared
+dependencies (such as a Vitest `jsdom` environment without `jsdom` in `devDependencies`),
+incorrect test/build configuration, module paths, Windows command shims, stale generated
+metadata, and objectively invalid generated test fixtures. The recovery agent may update
+the necessary manifest or configuration even when the planner omitted that support file;
+the harness performs setup, refreshes generated lockfiles, and reruns the exact checks.
+Recovery is forbidden from deleting, skipping, or weakening tests just to make CI green.
+
 The default limit is one recovery pass. Set `AGENT_TRACKER_RECOVERY_CYCLES=0` to disable it
 or choose another bounded value. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;
 when unset, recovery uses the ticket's assigned model. Recovery transcripts appear beside

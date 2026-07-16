@@ -86,6 +86,21 @@ class Provider(unittest.TestCase):
         self.assertIn("RECOVERY: needs_human", prompt)
         self.assertIn("reviewer rejected smooth scroll", prompt)
 
+    def test_recovery_prompt_treats_missing_dependency_as_repairable(self):
+        ticket = {"id": "CX-R2", "title": "repair test environment", "spec": {
+            "goal": "make the tilemap tests pass", "constraints": [],
+            "non_goals": [], "files": ["src/scenes/WorldScene.ts"]},
+            "acceptance": [{"kind": "command", "run": "npm run test"}],
+            "execution": {"attempt": 3}}
+        failure = "MISSING DEPENDENCY Cannot find dependency 'jsdom'"
+        with mock.patch("orchestrator.context.for_prompt", return_value=""):
+            prompt = agents_live.recovery_prompt(ticket, failure)
+        self.assertIn("Reproducible local build and test failures are repair work", prompt)
+        self.assertIn("declare the correct runtime/dev dependency", prompt)
+        self.assertIn("planner omitted them from the predicted file footprint", prompt)
+        self.assertIn("Do not hand-edit generated lockfiles", prompt)
+        self.assertIn(failure, prompt)
+
     def test_recovery_action_parser_fails_safe(self):
         self.assertEqual(agents_live.parse_recovery("RECOVERY: retry"), "retry")
         self.assertEqual(agents_live.parse_recovery("unclear response"), "needs_human")
