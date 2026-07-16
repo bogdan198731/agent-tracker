@@ -67,6 +67,12 @@ class ProjectDetection(unittest.TestCase):
             self.assertEqual(profile.setup[0]["when_present"], "package.json")
             self.assertIn("package.json", projects.bootstrap_files(profile))
 
+    def test_new_node_project_freezes_test_and_production_build_gates(self):
+        with tempfile.TemporaryDirectory() as td:
+            profile = projects.detect(td, "node")
+            self.assertEqual([item["run"] for item in profile.checks],
+                             ["npm run test", "npm run build"])
+
     def test_answer_hint_understands_common_typo(self):
         self.assertEqual(projects.hint_from_answers([{"a": "Use Anguar"}]), "angular")
 

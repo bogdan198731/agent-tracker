@@ -138,9 +138,14 @@ def _new_profile(root: Path, stack: str) -> ProjectProfile:
                         "angular.json", "package.json"),
             "node": ("src/index.ts", "src/index.js", "package.json"),
         }[stack]
-        check = "test" if stack == "node" else "build"
+        # A new Node/TypeScript app must prove both behavioral tests and its
+        # production compilation. The scaffold ticket owns creating these scripts;
+        # freezing only `test` here lets build-only TypeScript failures escape every
+        # downstream ticket in the plan.
+        check_names = ("test", "build") if stack == "node" else ("build",)
         return ProjectProfile(stack, root, (setup,),
-                              (_command(["npm", "run", check], timeout=600),),
+                              tuple(_command(["npm", "run", name], timeout=600)
+                                    for name in check_names),
                               shared, ("new project",))
     if stack == "python":
         return ProjectProfile(stack, root, (),
