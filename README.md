@@ -240,7 +240,10 @@ If a worker makes a concrete sandbox edit but forgets the final recovery marker,
 harness treats it only as a candidate repair and validates it through the same setup, CI,
 and review gates. A malformed response with no edit still escalates safely.
 
-The default limit is one recovery pass. Set `AGENT_TRACKER_RECOVERY_CYCLES=0` to disable it
+Before each pass, the harness runs the exact deterministic acceptance commands and gives
+their current output to the recovery agent; a builder crash can no longer hide the real
+test failure. The default limit is two repair/verify cycles so chained tooling failures can
+be fixed while remaining bounded. Set `AGENT_TRACKER_RECOVERY_CYCLES=0` to disable it
 or choose another bounded value. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;
 when unset, recovery uses the ticket's assigned model. Recovery transcripts appear beside
 builder and reviewer transcripts, and their usage is recorded with spend role `recovery`.

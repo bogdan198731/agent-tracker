@@ -208,8 +208,8 @@ def recovery_prompt(ticket: dict, issue: str) -> str:
         "work, never commit, never edit CONTEXT.md, and do not weaken tests or acceptance "
         "checks. The harness will run deterministic verification and an independent "
         "reviewer after any resolved outcome.\n\n"
-        "End with exactly one final line: `RECOVERY: repaired`, `RECOVERY: retry`, or "
-        "`RECOVERY: needs_human`."
+        "End with exactly one plain-text final line, without Markdown backticks: "
+        "RECOVERY: repaired, RECOVERY: retry, or RECOVERY: needs_human."
     )
     ctx = context.for_prompt(sandbox.repo_for(ticket))
     if ctx:
@@ -217,14 +217,19 @@ def recovery_prompt(ticket: dict, issue: str) -> str:
     return prompt
 
 
+_RECOVERY_ACTION = re.compile(
+    r"(?im)^\s*`?RECOVERY:\s*(repaired|retry|needs_human)`?\s*$"
+)
+
+
 def parse_recovery(text: str) -> str:
-    actions = re.findall(r"(?im)^RECOVERY:\s*(repaired|retry|needs_human)\s*$", text)
+    actions = _RECOVERY_ACTION.findall(text)
     return actions[-1].lower() if actions else "needs_human"
 
 
 def recovery_contract_valid(text: str) -> bool:
     """Whether the recovery worker honored the machine-readable final-line contract."""
-    return bool(re.findall(r"(?im)^RECOVERY:\s*(repaired|retry|needs_human)\s*$", text))
+    return bool(_RECOVERY_ACTION.findall(text))
 
 
 def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:

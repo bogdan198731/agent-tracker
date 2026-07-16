@@ -95,6 +95,17 @@ class LiveBackend:
         wt = sandbox.workdir(ticket)
         attempt = ticket["execution"].get("attempt", 1)
         issue = ticket["execution"].get("recovery_issue") or "Unclassified failure"
+        try:
+            preflight_green, preflight_failures = sandbox.run_acceptance(ticket, wt)
+            if preflight_green:
+                issue += ("\n\nFresh deterministic recovery preflight: PASS. Investigate the "
+                          "original failure and return retry only if no repository repair "
+                          "is needed.")
+            else:
+                issue += ("\n\nFresh deterministic recovery preflight: FAIL\n" +
+                          "\n\n".join(preflight_failures)[-5000:])
+        except Exception as exc:  # the recovery agent should see runner crashes too
+            issue += f"\n\nFresh deterministic recovery preflight crashed: {exc}"
         before = sandbox.working_tree_fingerprint(ticket)
         res = runners.run_recovery(ticket, str(wt), issue)
         sandbox.save_transcript(ticket["id"], attempt, "recovery", res["notes"])

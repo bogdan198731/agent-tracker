@@ -103,6 +103,7 @@ class Provider(unittest.TestCase):
 
     def test_recovery_action_parser_fails_safe(self):
         self.assertEqual(agents_live.parse_recovery("RECOVERY: retry"), "retry")
+        self.assertEqual(agents_live.parse_recovery("`RECOVERY: repaired`"), "repaired")
         self.assertEqual(agents_live.parse_recovery("unclear response"), "needs_human")
         self.assertTrue(agents_live.recovery_contract_valid("RECOVERY: repaired"))
         self.assertFalse(agents_live.recovery_contract_valid("May I run npm test?"))

@@ -58,6 +58,8 @@ class LiveBackend(unittest.TestCase):
         result = {"action": "repaired", "notes": "fixed\nRECOVERY: repaired",
                   "tokens": 10, "usd": 0.01, "seconds": 2}
         with mock.patch("orchestrator.backends.sandbox.workdir", return_value="wt"), \
+             mock.patch("orchestrator.backends.sandbox.run_acceptance",
+                        return_value=(True, [])), \
              mock.patch("orchestrator.backends.sandbox.working_tree_fingerprint",
                         side_effect=["before", "after"]), \
              mock.patch("orchestrator.backends.runners.run_recovery", return_value=result), \
@@ -76,6 +78,8 @@ class LiveBackend(unittest.TestCase):
                   "notes": "Created vitest.setup.ts. May I run npm test?",
                   "tokens": 10, "usd": 0.01, "seconds": 2}
         with mock.patch("orchestrator.backends.sandbox.workdir", return_value="wt"), \
+             mock.patch("orchestrator.backends.sandbox.run_acceptance",
+                        return_value=(True, [])), \
              mock.patch("orchestrator.backends.sandbox.working_tree_fingerprint",
                         side_effect=["clean", "edited"]), \
              mock.patch("orchestrator.backends.runners.run_recovery", return_value=result), \
@@ -95,6 +99,8 @@ class LiveBackend(unittest.TestCase):
         result = {"action": "needs_human", "contract_valid": False,
                   "notes": "I am unsure", "tokens": 1, "usd": 0, "seconds": 1}
         with mock.patch("orchestrator.backends.sandbox.workdir", return_value="wt"), \
+             mock.patch("orchestrator.backends.sandbox.run_acceptance",
+                        return_value=(True, [])), \
              mock.patch("orchestrator.backends.sandbox.working_tree_fingerprint",
                         side_effect=["same", "same"]), \
              mock.patch("orchestrator.backends.runners.run_recovery", return_value=result), \
@@ -103,6 +109,27 @@ class LiveBackend(unittest.TestCase):
             out = backends.LiveBackend().recover(t)
         self.assertFalse(out["resolved"])
         self.assertEqual(out["action"], "needs_human")
+
+    def test_fresh_acceptance_failure_is_sent_to_recovery_agent(self):
+        t = ticket()
+        result = {"action": "repaired", "contract_valid": True,
+                  "notes": "RECOVERY: repaired", "tokens": 1, "usd": 0, "seconds": 1}
+        failure = "$ npm run test\nCannot find module 'phaser3spectorjs'"
+        with mock.patch("orchestrator.backends.sandbox.workdir", return_value="wt"), \
+             mock.patch("orchestrator.backends.sandbox.run_acceptance",
+                        return_value=(False, [failure])), \
+             mock.patch("orchestrator.backends.sandbox.working_tree_fingerprint",
+                        side_effect=["before", "after"]), \
+             mock.patch("orchestrator.backends.runners.run_recovery",
+                        return_value=result) as recover, \
+             mock.patch("orchestrator.backends.sandbox.save_transcript"), \
+             mock.patch("orchestrator.backends.sandbox.run_setup", return_value=(True, [])), \
+             mock.patch("orchestrator.backends.sandbox.commit"), \
+             mock.patch("orchestrator.backends.sandbox.changed_files", return_value=[]):
+            backends.LiveBackend().recover(t)
+        issue = recover.call_args.args[2]
+        self.assertIn("Fresh deterministic recovery preflight: FAIL", issue)
+        self.assertIn("phaser3spectorjs", issue)
 
 
 class ClaudeDiagnostics(unittest.TestCase):
