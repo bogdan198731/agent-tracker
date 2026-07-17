@@ -249,6 +249,11 @@ It can repair shared manifests, test configuration, or cross-ticket source incom
 while preserving both features; isolated branch checks can no longer misclassify the failure
 as healthy and loop until human escalation.
 
+If that reconciliation leaves conflict markers, a resumed run passes the preserved sandbox
+and conflict evidence to the agent before running project setup. This matters when a shared
+manifest is conflicted: setup cannot parse it until the agent resolves the merge. Setup, CI,
+review, and post-merge checks still run afterward, so the bypass does not weaken any gate.
+
 Before each pass, the harness runs the exact deterministic acceptance commands and gives
 their current output to the recovery agent; a builder crash can no longer hide the real
 test failure. Failed-repair history is carried into the next pass, and edits confined to

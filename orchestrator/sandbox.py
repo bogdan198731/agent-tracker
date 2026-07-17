@@ -73,6 +73,13 @@ def resumable(ticket: dict) -> bool:
     return branch.returncode == 0 and branch.stdout.strip() == branch_name(ticket["id"])
 
 
+def conflicted_files(ticket_id: str) -> list[str]:
+    """Unmerged paths currently waiting for an agent in a ticket worktree."""
+    return [line for line in
+            _git(["diff", "--name-only", "--diff-filter=U"], worktree_path(ticket_id))
+            .stdout.splitlines() if line.strip()]
+
+
 def create(ticket_id: str, repo: Path = TOYREPO) -> Path:
     """Fresh worktree + branch cut from the repo's main. Removes any leftover first —
     including debris from a crashed/interrupted run: a worktree dir git no longer
@@ -279,9 +286,11 @@ def _snapshot_file(ticket_id: str) -> Path:
 def prepare(ticket: dict) -> Path:
     """Set up the build: a fresh worktree (git) or the folder itself + a snapshot (plain)."""
     repo = repo_for(ticket)
+    resumed_with_conflicts = False
     if is_git_repo(repo):
         if (ticket.get("execution") or {}).get("resume_sandbox") and resumable(ticket):
             folder = worktree_path(ticket["id"])
+            resumed_with_conflicts = bool(conflicted_files(ticket["id"]))
         else:
             folder = create(ticket["id"], repo)
     else:
@@ -290,6 +299,11 @@ def prepare(ticket: dict) -> Path:
         sp.parent.mkdir(parents=True, exist_ok=True)
         sp.write_text(json.dumps(_snapshot(repo)), encoding="utf-8")
         folder = repo
+    # A manifest may itself contain conflict markers. Running npm/pip/etc. before
+    # the agent resolves them would fail sandbox preparation and re-escalate without
+    # ever giving the agent a turn. Verification still owns setup after the repair.
+    if resumed_with_conflicts:
+        return folder
     green, failures = run_setup(ticket, folder)
     if not green:
         raise RuntimeError("project setup failed:\n" + "\n\n".join(failures))

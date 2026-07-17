@@ -262,10 +262,15 @@ def advance(cur, t: dict) -> int:
             transition(cur, tid, "sandbox_failed", "system:orchestrator",
                        {"note": f"sandbox prepare failed: {e}"})
             return 1
-        # A fresh or explicitly resumed worktree starts a new human-approved run;
-        # stale review feedback no longer describes the requested attempt.
+        # A fresh worktree discards stale feedback. A resumed conflicted/repaired
+        # worktree keeps its concrete escalation evidence so the next agent knows
+        # why the preserved sandbox needs attention before setup and CI run again.
+        resumed = bool(execution.get("resume_sandbox"))
+        feedback = list(execution.get("feedback") or []) if resumed else []
+        if resumed and execution.get("recovery_issue"):
+            feedback.append(execution["recovery_issue"])
         transition(cur, tid, "worker_spawned", "system:orchestrator",
-                   {"execution": {"attempt": attempt, "feedback": [],
+                   {"execution": {"attempt": attempt, "feedback": feedback,
                                   "resume_sandbox": False, "recovery_cycles": 0,
                                   "recovery_issue": None, "recovery_notes": None}})
 

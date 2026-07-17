@@ -19,6 +19,26 @@ def ticket(*, cycles=0):
 
 
 class Orchestration(unittest.TestCase):
+    def test_resumed_run_keeps_escalation_evidence_for_builder(self):
+        t = ticket()
+        t["state"] = "queued"
+        t["execution"].update({
+            "resume_sandbox": True,
+            "recovery_issue": "Resolve conflict markers in package.json",
+            "feedback": ["preserve both sibling features"],
+        })
+        backend = SimpleNamespace(prepare_sandbox=mock.Mock())
+        with mock.patch.object(orch, "BACKEND", backend), \
+             mock.patch.object(orch, "transition") as transition:
+            self.assertEqual(orch.advance(object(), t), 1)
+        execution = transition.call_args.args[4]["execution"]
+        self.assertEqual(execution["recovery_cycles"], 0)
+        self.assertFalse(execution["resume_sandbox"])
+        self.assertEqual(execution["feedback"], [
+            "preserve both sibling features",
+            "Resolve conflict markers in package.json",
+        ])
+
     def test_resolved_recovery_returns_through_ci(self):
         result = {"resolved": True, "action": "retry", "notes": "false rejection",
                   "tokens": 0, "usd": 0, "changed_files": []}

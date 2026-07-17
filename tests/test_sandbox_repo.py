@@ -58,6 +58,28 @@ class RepoSelection(unittest.TestCase):
             finally:
                 sandbox.remove(ticket["id"], repo)
 
+    def test_resumed_conflict_reaches_agent_before_setup(self):
+        """A conflicted package manifest must not fail setup before the repair turn."""
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "project"
+            repo.mkdir()
+            (repo / ".git").mkdir()
+            folder = Path(d) / "ticket-worktree"
+            folder.mkdir()
+            ticket = {
+                "id": "RESUME-CONFLICT-1", "spec": {"repo": str(repo)},
+                "acceptance": [{"kind": "setup", "stage": "setup",
+                                "run": "npm install", "argv": ["npm", "install"]}],
+                "execution": {"resume_sandbox": True},
+            }
+            with mock.patch("orchestrator.sandbox.resumable", return_value=True), \
+                 mock.patch("orchestrator.sandbox.worktree_path", return_value=folder), \
+                 mock.patch("orchestrator.sandbox.conflicted_files",
+                            return_value=["package.json"]), \
+                 mock.patch("orchestrator.sandbox.run_setup") as setup:
+                self.assertEqual(sandbox.prepare(ticket), folder)
+            setup.assert_not_called()
+
 
 class StaleDebris(unittest.TestCase):
     def test_create_heals_an_interrupted_runs_leftovers(self):
