@@ -432,18 +432,37 @@ def advance(cur, t: dict) -> int:
             return 1
         if not merge_result["green"]:
             failures = "\n".join(merge_result.get("failures") or [])[-3000:]
+            if merge_result.get("integration_prepared"):
+                conflicts = merge_result.get("integration_conflicts") or []
+                integration_note = (
+                    "\n\nThe harness merged current main into this ticket's sandbox. "
+                    "Reproduce and repair the failure in that combined tree; preserve "
+                    "both this ticket and already-merged sibling features."
+                )
+                if conflicts:
+                    integration_note += (
+                        " Resolve the remaining conflict markers in: " +
+                        ", ".join(conflicts) + "."
+                    )
+            else:
+                integration_note = (
+                    "\n\nThe harness could not prepare the combined integration sandbox: " +
+                    str(merge_result.get("integration_error") or "unknown error")
+                )
             if attempt < max_attempts:
                 transition(cur, tid, "post_merge_checks_failed", "ci:merge-queue",
                            {"execution": {
                                "attempt": attempt + 1,
                                "feedback": _with_feedback(
                                    execution, "Post-merge checks failed after integration; "
-                                   "the merge was rolled back:\n" + failures),
+                                   "the merge was rolled back:\n" + failures +
+                                   integration_note),
                            }, "note": "post-merge checks failed; merge rolled back"})
             else:
                 transition(cur, tid, "post_merge_checks_exhausted", "ci:merge-queue",
                            {"execution": {"recovery_issue":
-                                          "Post-merge checks failed after rollback:\n" + failures},
+                                          "Post-merge checks failed after rollback:\n" +
+                                          failures + integration_note},
                             "note": "post-merge checks failed; merge rolled back; recovery requested"})
             return 1
         transition(cur, tid, "merge_completed", "ci:merge-queue",

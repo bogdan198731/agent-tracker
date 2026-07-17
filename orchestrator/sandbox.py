@@ -181,6 +181,12 @@ def _merge_checked(ticket_id: str, title: str, repo: Path, ticket: dict) -> dict
     On conflict the merge is ABORTED so main stays pristine — one conflicted ticket
     must never wedge every merge behind it — and MergeConflict is raised so the
     orchestrator can send the ticket back to its builder (rebase_conflict).
+
+    A clean merge can still fail only after it is combined with newer work on main.
+    In that case, roll main back and merge main into the ticket branch. The ticket
+    sandbox then contains the exact integration candidate that failed, so the next
+    builder or recovery pass can reproduce and repair cross-ticket incompatibilities
+    without asking a human to reconstruct the merged state.
     """
     branch = branch_name(ticket_id)
     before = _git(["rev-parse", "HEAD"], repo).stdout.strip()
@@ -193,12 +199,23 @@ def _merge_checked(ticket_id: str, title: str, repo: Path, ticket: dict) -> dict
                                 f"{(merged.stdout + merged.stderr).strip()[:300]}")
         raise RuntimeError(f"merge failed for {ticket_id}: {merged.stderr}")
     green, failures = run_acceptance(ticket, repo)
+    integration_prepared = False
+    integration_conflicts: list[str] = []
+    integration_error: str | None = None
     if not green:
         rolled_back = _git(["reset", "--hard", before], repo)
         if rolled_back.returncode != 0:
             raise RuntimeError(f"post-merge checks failed and rollback failed for {ticket_id}: "
                                f"{rolled_back.stderr[:300]}")
-    return {"green": green, "failures": failures, "rolled_back": not green}
+        try:
+            integration_conflicts = reconcile(ticket_id, repo)
+            integration_prepared = True
+        except Exception as exc:  # preserve gate evidence even if preparation fails
+            integration_error = str(exc)
+    return {"green": green, "failures": failures, "rolled_back": not green,
+            "integration_prepared": integration_prepared,
+            "integration_conflicts": integration_conflicts,
+            "integration_error": integration_error}
 
 
 def merge(ticket_id: str, title: str, repo: Path = TOYREPO) -> bool:

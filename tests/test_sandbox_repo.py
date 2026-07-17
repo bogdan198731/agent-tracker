@@ -193,6 +193,64 @@ class MergeConflicts(unittest.TestCase):
             finally:
                 sandbox.remove(tid, repo)
 
+    def test_red_post_merge_gate_prepares_combined_ticket_sandbox_for_recovery(self):
+        """Recovery sees a failure caused only by combining a ticket with new main."""
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "proj"
+            repo.mkdir()
+            (repo / "base.txt").write_text("base\n", encoding="utf-8")
+            for args in (["init", "-q"], ["checkout", "-q", "-b", "main"],
+                         ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                         ["add", "-A"], ["commit", "-q", "-m", "init"]):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+            tid = "INTEGRATION-RECOVERY-1"
+            wt = sandbox.create(tid, repo)
+            (wt / "ticket.txt").write_text("ticket feature\n", encoding="utf-8")
+            sandbox.stage_and_commit(tid, 1)
+
+            # A sibling lands after this ticket was cut. Each side is green alone;
+            # the deterministic gate below rejects only their combined state.
+            (repo / "sibling.txt").write_text("sibling feature\n", encoding="utf-8")
+            for args in (["add", "sibling.txt"], ["commit", "-q", "-m", "sibling"]):
+                subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+            main_before = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            ticket = {
+                "id": tid, "title": "integration-only failure",
+                "spec": {"repo": str(repo)},
+                "acceptance": [{
+                    "kind": "command", "stage": "verify",
+                    "run": "python reject incompatible combined features",
+                    "argv": ["python", "-c", "import pathlib,sys; "
+                             "sys.exit(pathlib.Path('ticket.txt').exists() and "
+                             "pathlib.Path('sibling.txt').exists())"],
+                }],
+            }
+            try:
+                self.assertTrue(sandbox.run_acceptance(ticket, wt)[0])
+                result = sandbox.integrate(ticket)
+                self.assertFalse(result["green"])
+                self.assertTrue(result["rolled_back"])
+                self.assertTrue(result["integration_prepared"])
+                self.assertIsNone(result["integration_error"])
+
+                # Main remains pristine. The ticket sandbox now is the rejected
+                # integration candidate and reproduces the deterministic failure.
+                main_after = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=repo, check=True,
+                    capture_output=True, text=True,
+                ).stdout.strip()
+                self.assertEqual(main_after, main_before)
+                self.assertFalse((repo / "ticket.txt").exists())
+                self.assertTrue((wt / "ticket.txt").exists())
+                self.assertTrue((wt / "sibling.txt").exists())
+                self.assertFalse(sandbox.run_acceptance(ticket, wt)[0])
+            finally:
+                sandbox.remove(tid, repo)
+
 
 class PlainFolder(unittest.TestCase):
     def test_plain_folder_is_edited_in_place_without_git(self):

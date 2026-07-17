@@ -242,6 +242,13 @@ If a worker makes a concrete sandbox edit but forgets the final recovery marker,
 harness treats it only as a candidate repair and validates it through the same setup, CI,
 and review gates. A malformed response with no edit still escalates safely.
 
+When checks fail only after a clean merge, the harness first rolls `main` back and then
+merges current `main` into the ticket worktree. The next builder or recovery pass therefore
+receives the exact rejected integration candidate, including already-merged sibling work.
+It can repair shared manifests, test configuration, or cross-ticket source incompatibilities
+while preserving both features; isolated branch checks can no longer misclassify the failure
+as healthy and loop until human escalation.
+
 Before each pass, the harness runs the exact deterministic acceptance commands and gives
 their current output to the recovery agent; a builder crash can no longer hide the real
 test failure. Failed-repair history is carried into the next pass, and edits confined to

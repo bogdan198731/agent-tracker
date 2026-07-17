@@ -103,6 +103,21 @@ class Provider(unittest.TestCase):
         self.assertIn("requesting package's manifest", prompt)
         self.assertIn(failure, prompt)
 
+    def test_recovery_prompt_treats_post_merge_incompatibility_as_repairable(self):
+        ticket = {"id": "CX-R3", "title": "repair integration", "spec": {
+            "goal": "keep sibling and ticket features working", "constraints": [],
+            "non_goals": [], "files": ["src/feature.js"]},
+            "acceptance": [{"kind": "command", "run": "npm run test"}],
+            "execution": {"attempt": 3}}
+        with mock.patch("orchestrator.context.for_prompt", return_value=""):
+            prompt = agents_live.recovery_prompt(
+                ticket,
+                "Post-merge checks failed: ReferenceError: require is not defined",
+            )
+        self.assertIn("combined tree as the authoritative reproduction", prompt)
+        self.assertIn("Cross-ticket incompatibilities", prompt)
+        self.assertIn("already-merged sibling behavior", prompt)
+
     def test_worker_may_run_only_safe_deterministic_acceptance_commands(self):
         ticket = {"acceptance": [
             {"kind": "setup", "stage": "setup", "argv": ["npm", "install"]},
