@@ -164,6 +164,50 @@ class PlannerSelectedProject(unittest.TestCase):
                       html)
 
 
+class PlannerProviderFailover(unittest.TestCase):
+    def test_selected_backup_stays_active_for_later_planner_calls(self):
+        conn = mock.MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchall.return_value = [
+            {"id": "codex", "model": "codex", "reputation": {}}]
+        seen = []
+        failover = {
+            "role": "planner",
+            "from": {"agent_id": "planner-1", "model": None, "provider": "claude"},
+            "to": {"agent_id": "codex", "model": "codex", "provider": "codex",
+                   "endpoint": {}},
+            "reason": "session limit", "remaining": [],
+        }
+
+        def fake_run(_prompt, routing, on_failover):
+            seen.append(dict(routing))
+            if len(seen) == 1:
+                on_failover(failover)
+            return "[]"
+
+        with mock.patch.object(server.runners, "run_planner", side_effect=fake_run):
+            propose, failovers = server._planner_proposer(conn)
+            propose("choose stack")
+            propose("decompose")
+
+        self.assertIsNone(seen[0]["model"])
+        self.assertEqual(seen[1]["model"], "codex")
+        self.assertEqual(seen[1]["assignee"], "codex")
+        self.assertEqual(failovers, [failover])
+        self.assertEqual(cur.execute.call_args.args[1], (["planner", "builder"],))
+
+    def test_planner_switch_is_written_to_the_event_log(self):
+        conn = mock.MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        failover = {"role": "planner", "from": {"provider": "claude"},
+                    "to": {"provider": "codex"}, "reason": "session limit"}
+        server._record_planner_failovers(conn, [failover])
+        sql, params = cur.execute.call_args.args
+        self.assertIn("provider.failover", sql)
+        self.assertIsNone(params[0])
+        conn.commit.assert_not_called()  # caller owns the surrounding transaction
+
+
 @unittest.skipUnless(server.os.name == "nt", "native folder dialog is Windows-only")
 class PickFolder(unittest.TestCase):
     def test_selected_path_comes_back(self):

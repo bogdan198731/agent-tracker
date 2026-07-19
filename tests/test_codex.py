@@ -28,11 +28,36 @@ if os.environ.get("CODEX_STUB_FAIL"):
     sys.exit(7)
 if os.environ.get("CODEX_STUB_SLEEP"):
     time.sleep(float(os.environ["CODEX_STUB_SLEEP"]))
+if os.environ.get("CODEX_STUB_SANDBOX_FAIL"):
+    print("orchestrator_helper_launch_failed: codex-windows-sandbox-setup.exe is missing",
+          file=sys.stderr)
 print(json.dumps({"type": "turn.completed", "usage": {"total_tokens": 321}}))
 '''
 
 
 class Provider(unittest.TestCase):
+    def test_desktop_child_process_binary_precedes_windowsapps_alias(self):
+        with tempfile.TemporaryDirectory() as td:
+            child_exe = Path(td) / "codex.exe"
+            child_exe.touch()
+            with mock.patch("orchestrator.codex_live._SANDBOX_BIN", child_exe), \
+                 mock.patch("orchestrator.codex_live.shutil.which",
+                            return_value="C:/Program Files/WindowsApps/codex.exe"):
+                self.assertEqual(codex_live.codex_exe(), str(child_exe))
+
+    def test_fresh_and_existing_databases_enroll_codex_non_destructively(self):
+        root = Path(__file__).resolve().parent.parent
+        schema = (root / "schema.sql").read_text(encoding="utf-8")
+        migration = (root / "orchestrator" / "migrate.py").read_text(encoding="utf-8")
+        for text in (schema, migration):
+            self.assertIn("values ('codex', 'builder', 'codex'", text)
+            self.assertIn("on conflict (id) do nothing", text)
+
+    def test_agent_model_picker_exposes_codex(self):
+        root = Path(__file__).resolve().parent.parent
+        html = (root / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="codex"></option>', html)
+
     def test_codex_models_route_to_the_cli_lane(self):
         self.assertEqual(runners.provider_of("codex"), "codex")
         self.assertEqual(runners.provider_of("codex/gpt-5.3-codex"), "codex")
@@ -187,6 +212,39 @@ class ExecWrapper(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEX_STUB_FAIL": "1"}):
             with self.assertRaisesRegex(codex_live.CodexError, "exit 7"):
                 codex_live.run_codex("work", self.dir.name)
+
+    def test_access_denied_startup_has_actionable_error(self):
+        denied = PermissionError(13, "Access is denied")
+        denied.winerror = 5
+        with mock.patch("orchestrator.codex_live.subprocess.Popen", side_effect=denied):
+            with self.assertRaisesRegex(codex_live.CodexError,
+                                        "AGENT_TRACKER_CODEX_EXE"):
+                codex_live.run_codex("work", self.dir.name)
+
+    def test_exit_zero_sandbox_failure_cannot_advance_as_success(self):
+        with mock.patch.dict(os.environ, {"CODEX_STUB_SANDBOX_FAIL": "1"}):
+            with self.assertRaisesRegex(codex_live.CodexError,
+                                        "sandbox infrastructure failed"):
+                codex_live.run_codex("work", self.dir.name)
+
+    def test_child_process_copy_requires_all_companions(self):
+        d = Path(self.dir.name) / ".sandbox-bin"
+        d.mkdir()
+        exe = d / "codex.exe"
+        exe.touch()
+        self.assertIn("codex-windows-sandbox-setup.exe",
+                      codex_live._missing_companions(str(exe)))
+        for name in ("codex-windows-sandbox-setup.exe", "codex-command-runner.exe",
+                     "codex-code-mode-host.exe"):
+            (d / name).touch()
+        self.assertEqual(codex_live._missing_companions(str(exe)), [])
+
+    def test_codex_child_path_includes_ripgrep(self):
+        with mock.patch("orchestrator.codex_live.shutil.which",
+                        return_value="C:/tools/rg/rg.exe"), \
+             mock.patch.dict(os.environ, {"PATH": "C:/Windows"}, clear=False):
+            env = codex_live._codex_env()
+        self.assertTrue(env["PATH"].startswith("C:\\tools\\rg" + os.pathsep))
 
     def test_timeout_terminates_the_process_tree(self):
         with mock.patch.dict(os.environ, {"CODEX_STUB_SLEEP": "2"}):

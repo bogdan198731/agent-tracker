@@ -16,7 +16,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from .commands import resolve_argv
+from .commands import command_env, resolve_argv
 
 ROOT = Path(__file__).resolve().parent.parent
 # The repo agents build in. Defaults to the calc toyrepo; point it at any git
@@ -118,7 +118,8 @@ def _run_item(item: dict, cwd: Path) -> subprocess.CompletedProcess:
         command = resolve_argv(command, cwd)
     return subprocess.run(command, shell=not bool(item.get("argv")), cwd=cwd,
                           capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=int(item.get("timeout") or 300))
+                          errors="replace", timeout=int(item.get("timeout") or 300),
+                          env=command_env())
 
 
 def _run_stage(ticket: dict, stage: str, cwd: Path | None = None) -> tuple[bool, list[str]]:
@@ -149,8 +150,13 @@ def run_setup(ticket: dict, cwd: Path | None = None) -> tuple[bool, list[str]]:
     if not items:
         return True, []
     signatures = []
-    for name in ("package.json", "package-lock.json", "pyproject.toml",
-                 "requirements.txt", "pom.xml", "Cargo.toml", "go.mod"):
+    # Setup output also depends on package-manager configuration. A recovery may
+    # add one of these without changing the manifest/lockfile; reusing the old
+    # cache entry would then skip the setup that makes the repair effective.
+    for name in ("package.json", "package-lock.json", ".npmrc", ".yarnrc",
+                 ".yarnrc.yml", "pnpm-workspace.yaml", "pyproject.toml",
+                 "requirements.txt", "pip.conf", "pom.xml", "settings.xml",
+                 "Cargo.toml", ".cargo/config.toml", "go.mod"):
         path = folder / name
         if path.exists():
             stat = path.stat()

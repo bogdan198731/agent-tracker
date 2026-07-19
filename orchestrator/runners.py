@@ -23,9 +23,10 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import agents_live
-from .commands import resolve_argv
+from .commands import command_env, resolve_argv
 
 OPENAI_BASE = os.environ.get("AGENT_TRACKER_OPENAI_BASE", "https://api.openai.com/v1")
 OPENAI_KEY = os.environ.get("AGENT_TRACKER_OPENAI_KEY") or os.environ.get("OPENAI_API_KEY")
@@ -42,6 +43,16 @@ def provider_of(model: str | None) -> str:
     return "openai"
 
 
+def provider_key(model: str | None, endpoint: dict | None = None) -> str:
+    """Quota boundary: CLI provider, or host for OpenAI-compatible endpoints."""
+    lane = provider_of(model)
+    if lane != "openai":
+        return lane
+    base = (endpoint or {}).get("base") or OPENAI_BASE
+    host = urlparse(base).netloc.lower() or base.lower()
+    return f"openai:{host}"
+
+
 def key_env_for(agent_id: str) -> str:
     """The env var an agent's API key is read from (keys never touch the DB)."""
     return "AGENT_TRACKER_KEY_" + re.sub(r"[^A-Z0-9]", "_", (agent_id or "").upper())
@@ -55,36 +66,110 @@ def _resolve_key(agent_id: str | None) -> str | None:
     return OPENAI_KEY  # global fallback (AGENT_TRACKER_OPENAI_KEY / OPENAI_API_KEY)
 
 
-def _claude_capacity_failure(exc: Exception) -> bool:
+def provider_capacity_failure(exc: BaseException) -> bool:
+    """Only provider availability/quota failures authorize cross-provider routing."""
     text = str(exc).lower()
     return any(marker in text for marker in (
-        "out of extra usage", "usage limit", "rate limit", "rate_limit",
+        "out of extra usage", "usage limit", "session limit", "rate limit",
+        "rate_limit", "too many requests", "http error 429", "exit 429",
+        "insufficient_quota", "resource_exhausted", "credit balance",
         "overloaded", "capacity", "resets ",
     ))
 
 
-def _codex_fallback_model(exc: Exception) -> str | None:
-    """Select Codex only for temporary Claude capacity failures.
+def _fallback_routes(ticket: dict, primary_model: str | None) -> list[dict]:
+    """Roster routes attached by dispatch, plus the legacy env fallback."""
+    routes = list((ticket.get("execution") or {}).get("provider_fallbacks") or [])
+    # Backward-compatible default for deployments that have not registered a
+    # roster yet. An explicitly empty value disables it.
+    if provider_of(primary_model) == "claude":
+        model = os.environ.get("AGENT_TRACKER_FALLBACK_MODEL", "codex").strip()
+        if model:
+            routes.append({"agent_id": "codex-fallback", "model": model})
+    primary_endpoint = (ticket.get("execution") or {}).get("endpoint") or {}
+    out, seen = [], {provider_key(primary_model, primary_endpoint)}
+    for route in routes:
+        model = (route or {}).get("model")
+        provider = provider_key(model, (route or {}).get("endpoint"))
+        if not model or provider in seen:
+            continue
+        seen.add(provider)
+        out.append(dict(route))
+    return out
 
-    Set AGENT_TRACKER_FALLBACK_MODEL to an empty string to disable, or to a
-    codex/<model> value to pin a particular Codex model.
-    """
-    if not _claude_capacity_failure(exc):
-        return None
-    model = os.environ.get("AGENT_TRACKER_FALLBACK_MODEL", "codex").strip()
-    return model if model and provider_of(model) == "codex" else None
+
+def _ticket_for_route(ticket: dict, route: dict) -> dict:
+    execution = dict(ticket.get("execution") or {})
+    execution.update({"model": route.get("model"),
+                      "assignee": route.get("agent_id") or route.get("assignee")})
+    execution["endpoint"] = route.get("endpoint") or {}
+    return {**ticket, "execution": execution}
 
 
-def _fallback_or_raise(exc: Exception, call):
-    model = _codex_fallback_model(exc)
-    if model is None:
-        raise exc
+def _with_failover(result: dict, role: str, primary: dict, route: dict,
+                   reason: BaseException, remaining: list[dict],
+                   failed_attempts: list[dict]) -> dict:
+    extra_tokens = sum(int(a.get("tokens") or 0) for a in failed_attempts)
+    extra_seconds = sum(float(a.get("seconds") or 0) for a in failed_attempts)
+    extra_usd = sum(float(a.get("usd") or 0) for a in failed_attempts)
+    return {**result,
+            "tokens": int(result.get("tokens") or 0) + extra_tokens,
+            "seconds": float(result.get("seconds") or 0) + extra_seconds,
+            "usd": float(result.get("usd") or 0) + extra_usd,
+            "provider_failover": {
+        "role": role,
+        "from": {"agent_id": primary.get("agent_id"), "model": primary.get("model"),
+                 "provider": provider_key(primary.get("model"), primary.get("endpoint"))},
+        "to": {"agent_id": route.get("agent_id") or route.get("assignee"),
+               "model": route.get("model"),
+               "provider": provider_key(route.get("model"), route.get("endpoint")),
+               "endpoint": route.get("endpoint") or {}},
+        "reason": str(reason)[:500],
+        "failed_attempts": failed_attempts,
+        "remaining": remaining,
+    }}
+
+
+def _capacity_failover(ticket: dict, role: str, primary: dict, invoke):
+    """Run primary; on capacity only, try one active route per other provider."""
     try:
-        return call(model)
-    except Exception as fallback_exc:
+        return invoke(primary)
+    except Exception as primary_exc:
+        if not provider_capacity_failure(primary_exc):
+            raise
+        routes = _fallback_routes(ticket, primary.get("model"))
+        if not routes:
+            raise
+        failures = []
+        failed_attempts = [{
+            "agent_id": primary.get("agent_id"), "model": primary.get("model"),
+            "error": str(primary_exc)[:500],
+            "tokens": int(getattr(primary_exc, "tokens", 0) or 0),
+            "seconds": float(getattr(primary_exc, "seconds", 0) or 0),
+            "usd": float(getattr(primary_exc, "usd", 0) or 0),
+        }]
+        for index, route in enumerate(routes):
+            try:
+                result = invoke(route)
+                return _with_failover(result, role, primary, route, primary_exc,
+                                      routes[index + 1:], failed_attempts)
+            except Exception as fallback_exc:
+                # The primary quota failure authorizes trying another provider;
+                # it does not authorize hiding a real defect encountered there.
+                if not provider_capacity_failure(fallback_exc):
+                    raise
+                failures.append(f"{route.get('model')}: {fallback_exc}")
+                failed_attempts.append({
+                    "agent_id": route.get("agent_id"), "model": route.get("model"),
+                    "error": str(fallback_exc)[:500],
+                    "tokens": int(getattr(fallback_exc, "tokens", 0) or 0),
+                    "seconds": float(getattr(fallback_exc, "seconds", 0) or 0),
+                    "usd": float(getattr(fallback_exc, "usd", 0) or 0),
+                })
         raise RuntimeError(
-            f"Claude capacity failure: {exc}; Codex fallback also failed: {fallback_exc}"
-        ) from fallback_exc
+            f"Provider capacity failover exhausted after {primary_exc}; "
+            + "; ".join(failures)
+        ) from primary_exc
 
 
 # --- dispatch -----------------------------------------------------------------
@@ -101,88 +186,162 @@ def _live_log(ticket: dict, role: str):
 def run_builder(ticket: dict, worktree: str) -> dict:
     ex = ticket["execution"]
     model = ex.get("model") or os.environ.get("AGENT_TRACKER_BUILDER_MODEL")
-    if provider_of(model) == "claude":
-        try:
-            return agents_live.run_builder(ticket, worktree, model=model)
-        except Exception as exc:
+    primary = {"agent_id": ex.get("assignee"), "model": model,
+               "endpoint": ex.get("endpoint") or {}}
+
+    def invoke(route):
+        routed = _ticket_for_route(ticket, route)
+        route_model = route.get("model")
+        if provider_of(route_model) == "claude":
+            return agents_live.run_builder(routed, worktree, model=route_model)
+        if provider_of(route_model) == "codex":
             from . import codex_live
-            return _fallback_or_raise(
-                exc, lambda fallback: codex_live.run_builder(
-                    ticket, worktree, model=fallback))
-    if provider_of(model) == "codex":
-        from . import codex_live
-        return codex_live.run_builder(ticket, worktree, model=model)
-    ep = ex.get("endpoint") or {}  # per-agent base/price carried from the auction
-    return _openai_agent(agents_live.builder_prompt(ticket), worktree, model,
-                         read_only=False, max_turns=25, agent_id=ex.get("assignee"),
-                         base=ep.get("base"), price=ep.get("price"),
-                         log=_live_log(ticket, "builder"), acceptance=ticket.get("acceptance"))
+            return codex_live.run_builder(routed, worktree, model=route_model)
+        ep = route.get("endpoint") or {}
+        return _openai_agent(
+            agents_live.builder_prompt(routed), worktree, route_model,
+            read_only=False, max_turns=25,
+            agent_id=route.get("agent_id") or route.get("assignee"),
+            base=ep.get("base"), price=ep.get("price"),
+            log=_live_log(ticket, "builder"), acceptance=ticket.get("acceptance"))
+
+    return _capacity_failover(ticket, "builder", primary, invoke)
 
 
-def run_planner(prompt: str) -> str:
+def run_planner(prompt: str, routing: dict | None = None, on_failover=None) -> str:
     """Single LLM call that decomposes an epic (no tools). Claude CLI, Codex CLI,
-    or OpenAI-compatible."""
-    model = os.environ.get("AGENT_TRACKER_PLANNER_MODEL")
-    if provider_of(model) == "claude":
+    or OpenAI-compatible. Capacity failures use the same cross-provider routes
+    as executable agent work; the public return stays plain text for planner.py."""
+    configured_model = os.environ.get("AGENT_TRACKER_PLANNER_MODEL")
+    route_state = dict(routing or {})
+    model = route_state.get("model") or configured_model
+    primary = {"agent_id": route_state.get("assignee") or "planner-1", "model": model,
+               "endpoint": route_state.get("endpoint") or {}}
+    ticket = {"execution": {"assignee": primary["agent_id"], "model": model,
+                            "endpoint": primary["endpoint"],
+                            "provider_fallbacks": route_state.get("provider_fallbacks") or []}}
+
+    # The Claude API rejects tool schemas whose top-level type is not "object",
+    # so array payloads ride inside an envelope. planner.py deliberately parses
+    # the requested array out of either provider's response.
+    if "clarifying questions" in prompt:
+        schema = {
+            "type": "object", "properties": {"questions": {
+                "type": "array", "maxItems": 8,
+                "items": {"type": "object", "properties": {
+                    "q": {"type": "string"}, "why": {"type": "string"},
+                    "suggest": {"type": "string"}},
+                    "required": ["q", "why", "suggest"],
+                    "additionalProperties": False}}},
+            "required": ["questions"], "additionalProperties": False,
+        }
+    elif "choosing the implementation stack" in prompt:
+        schema = {
+            "type": "object", "properties": {
+                "stack": {"type": "string"}, "reason": {"type": "string"}},
+            "required": ["stack", "reason"], "additionalProperties": False,
+        }
+    else:
+        schema = {
+            "type": "object", "properties": {"tickets": {
+                "type": "array", "minItems": 1, "maxItems": 20,
+                "items": {"type": "object", "properties": {
+                    "title": {"type": "string"}, "goal": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}},
+                    "shared_files": {"type": "array", "items": {"type": "string"}},
+                    "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"]},
+                    "blocked_by": {"type": "array", "items": {"type": "string"}}},
+                    "required": ["title", "goal", "files", "shared_files",
+                                 "difficulty", "blocked_by"],
+                    "additionalProperties": False}}},
+            "required": ["tickets"], "additionalProperties": False,
+        }
+
+    def invoke(route):
         from . import sandbox
-        res = agents_live.run_claude(prompt, cwd=str(sandbox.ROOT),
-                                     allowed_tools="Read", model=model, max_turns=2)
-        return res["text"]
-    if provider_of(model) == "codex":
-        from . import codex_live, sandbox
-        return codex_live.run_codex(prompt, cwd=str(sandbox.ROOT),
-                                    sandbox="read-only", model=model)["text"]
-    data = _chat(model, [{"role": "system", "content": "Respond only with the requested JSON."},
-                         {"role": "user", "content": prompt}], [], OPENAI_BASE, _resolve_key("planner"))
-    return data["choices"][0]["message"].get("content") or ""
+        route_model = route.get("model")
+        if provider_of(route_model) == "claude":
+            return agents_live.run_claude(
+                prompt, cwd=str(sandbox.ROOT), allowed_tools="", model=route_model,
+                max_turns=3, json_schema=schema)
+        if provider_of(route_model) == "codex":
+            from . import codex_live
+            return codex_live.run_codex(
+                prompt, cwd=str(sandbox.ROOT), sandbox="read-only", model=route_model)
+        ep = route.get("endpoint") or {}
+        base_url = ep.get("base") or OPENAI_BASE
+        started = time.monotonic()
+        data = _chat(
+            route_model,
+            [{"role": "system", "content": "Respond only with the requested JSON."},
+             {"role": "user", "content": prompt}],
+            [], base_url, _resolve_key(route.get("agent_id") or "planner"))
+        tokens = int((data.get("usage") or {}).get("total_tokens") or 0)
+        local = "localhost" in base_url or "127.0.0.1" in base_url
+        ppm = PRICE_PER_MTOK if ep.get("price") is None else float(ep["price"])
+        return {"text": data["choices"][0]["message"].get("content") or "",
+                "tokens": tokens, "usd": 0.0 if local else round(tokens / 1_000_000 * ppm, 4),
+                "seconds": time.monotonic() - started, "turns": 1}
+
+    result = _capacity_failover(ticket, "planner", primary, invoke)
+    if result.get("provider_failover") and on_failover:
+        on_failover(result["provider_failover"])
+    return result["text"]
 
 
 def run_reviewer(ticket: dict, worktree: str, diff: str) -> dict:
     model = os.environ.get("AGENT_TRACKER_REVIEWER_MODEL")
-    if provider_of(model) == "claude":
-        try:
-            return agents_live.run_reviewer(ticket, worktree, diff, model=model)
-        except Exception as exc:
+    primary = {"agent_id": "reviewer", "model": model, "endpoint": {}}
+
+    def invoke(route):
+        route_model = route.get("model")
+        if provider_of(route_model) == "claude":
+            return agents_live.run_reviewer(ticket, worktree, diff, model=route_model)
+        if provider_of(route_model) == "codex":
             from . import codex_live
-            return _fallback_or_raise(
-                exc, lambda fallback: codex_live.run_reviewer(
-                    ticket, worktree, diff, model=fallback))
-    if provider_of(model) == "codex":
-        from . import codex_live
-        return codex_live.run_reviewer(ticket, worktree, diff, model=model)
-    res = _openai_agent(agents_live.reviewer_prompt(ticket, diff), worktree, model,
-                        read_only=True, max_turns=12, agent_id="reviewer",
-                        log=_live_log(ticket, "reviewer"),
-                        acceptance=[item for item in ticket.get("acceptance", [])
-                                    if item.get("kind") != "setup"])
-    return {**res, "verdict": agents_live.parse_verdict(res["text"]), "notes": res["text"]}
+            return codex_live.run_reviewer(ticket, worktree, diff, model=route_model)
+        ep = route.get("endpoint") or {}
+        res = _openai_agent(
+            agents_live.reviewer_prompt(ticket, diff), worktree, route_model,
+            read_only=True, max_turns=12,
+            agent_id=route.get("agent_id") or "reviewer",
+            base=ep.get("base"), price=ep.get("price"),
+            log=_live_log(ticket, "reviewer"),
+            acceptance=[item for item in ticket.get("acceptance", [])
+                        if item.get("kind") != "setup"])
+        return {**res, "verdict": agents_live.parse_verdict(res["text"]),
+                "notes": res["text"]}
+
+    return _capacity_failover(ticket, "reviewer", primary, invoke)
 
 
 def run_recovery(ticket: dict, worktree: str, issue: str) -> dict:
     ex = ticket["execution"]
     override = os.environ.get("AGENT_TRACKER_RECOVERY_MODEL")
     model = override or ex.get("model") or os.environ.get("AGENT_TRACKER_BUILDER_MODEL")
-    if provider_of(model) == "claude":
-        try:
-            return agents_live.run_recovery(ticket, worktree, issue, model=model)
-        except Exception as exc:
+    primary = {"agent_id": "recovery" if override else ex.get("assignee"),
+               "model": model, "endpoint": {} if override else (ex.get("endpoint") or {})}
+
+    def invoke(route):
+        routed = _ticket_for_route(ticket, route)
+        route_model = route.get("model")
+        if provider_of(route_model) == "claude":
+            return agents_live.run_recovery(routed, worktree, issue, model=route_model)
+        if provider_of(route_model) == "codex":
             from . import codex_live
-            return _fallback_or_raise(
-                exc, lambda fallback: codex_live.run_recovery(
-                    ticket, worktree, issue, model=fallback))
-    if provider_of(model) == "codex":
-        from . import codex_live
-        return codex_live.run_recovery(ticket, worktree, issue, model=model)
-    ep = {} if override else (ex.get("endpoint") or {})
-    res = _openai_agent(
-        agents_live.recovery_prompt(ticket, issue), worktree, model,
-        read_only=False, max_turns=20, agent_id="recovery",
-        base=ep.get("base"), price=ep.get("price"), log=_live_log(ticket, "recovery"),
-        acceptance=ticket.get("acceptance"),
-    )
-    return {**res, "action": agents_live.parse_recovery(res["text"]),
-            "contract_valid": agents_live.recovery_contract_valid(res["text"]),
-            "notes": res["text"]}
+            return codex_live.run_recovery(routed, worktree, issue, model=route_model)
+        ep = route.get("endpoint") or {}
+        res = _openai_agent(
+            agents_live.recovery_prompt(routed, issue), worktree, route_model,
+            read_only=False, max_turns=20,
+            agent_id=route.get("agent_id") or "recovery",
+            base=ep.get("base"), price=ep.get("price"),
+            log=_live_log(ticket, "recovery"), acceptance=ticket.get("acceptance"))
+        return {**res, "action": agents_live.parse_recovery(res["text"]),
+                "contract_valid": agents_live.recovery_contract_valid(res["text"]),
+                "notes": res["text"]}
+
+    return _capacity_failover(ticket, "recovery", primary, invoke)
 
 
 # --- OpenAI-compatible agentic loop -------------------------------------------
@@ -250,7 +409,8 @@ def _exec_tool(name: str, args: dict, worktree: Path,
             r = subprocess.run(command,
                                shell=not bool(item.get("argv")), cwd=worktree,
                                capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=int(item.get("timeout") or 300))
+                               errors="replace", timeout=int(item.get("timeout") or 300),
+                               env=command_env())
             output.append(f"$ {item['run']}\nexit {r.returncode}\n{r.stdout}{r.stderr}")
             code = code or r.returncode
         return f"exit {code}\n" + "\n".join(output)[-4000:]

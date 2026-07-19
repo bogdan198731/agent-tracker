@@ -6,11 +6,13 @@ can drive file edits + tests through the same runner contract the backend uses.
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from orchestrator import orchestrator as orch
 from orchestrator import runners
 from tests.mock_openai import MockOpenAI
 
@@ -39,6 +41,12 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(runners.provider_of("gpt-4o"), "openai")
         self.assertEqual(runners.provider_of("ollama/qwen2.5-coder"), "openai")
 
+    def test_openai_compatible_hosts_are_distinct_quota_boundaries(self):
+        self.assertNotEqual(
+            runners.provider_key("gpt-4o", {"base": "https://api.openai.com/v1"}),
+            runners.provider_key("qwen", {"base": "http://localhost:11434/v1"}),
+        )
+
     def test_claude_quota_failure_falls_back_to_codex_reviewer(self):
         result = {"verdict": "approve", "notes": "ok", "tokens": 1, "usd": 0}
         with mock.patch.dict(os.environ, {"AGENT_TRACKER_FALLBACK_MODEL": "codex",
@@ -50,6 +58,23 @@ class Dispatch(unittest.TestCase):
             out = runners.run_reviewer(TICKET, "wt", "diff")
         self.assertEqual(out["verdict"], "approve")
         self.assertEqual(fallback.call_args.kwargs["model"], "codex")
+
+    def test_claude_session_limit_falls_back_to_registered_codex_planner(self):
+        routing = {"assignee": "planner-1", "model": None, "endpoint": {},
+                   "provider_fallbacks": [
+                       {"agent_id": "codex", "model": "codex"}]}
+        failovers = []
+        with mock.patch("orchestrator.agents_live.run_claude",
+                        side_effect=RuntimeError(
+                            "You've hit your session limit · resets 10:50pm "
+                            "(Europe/Bucharest)")), \
+             mock.patch("orchestrator.codex_live.run_codex",
+                        return_value={"text": '[{"title":"x"}]', "tokens": 4,
+                                      "usd": 0.0, "seconds": 1.0}):
+            out = runners.run_planner("Decompose the epic", routing, failovers.append)
+        self.assertEqual(out, '[{"title":"x"}]')
+        self.assertEqual(failovers[0]["role"], "planner")
+        self.assertEqual(failovers[0]["to"]["agent_id"], "codex")
 
     def test_non_capacity_claude_failure_does_not_switch_provider(self):
         with mock.patch.dict(os.environ, {"AGENT_TRACKER_REVIEWER_MODEL": ""}), \
@@ -76,6 +101,98 @@ class Dispatch(unittest.TestCase):
             self.assertEqual(runners.run_recovery(ticket, "wt", "broken")["action"], "retry")
         self.assertEqual(builder.call_args.kwargs["model"], "codex")
         self.assertEqual(recovery.call_args.kwargs["model"], "codex")
+
+    def test_codex_quota_failure_uses_registered_claude_route(self):
+        ticket = {**TICKET, "execution": {
+            "model": "codex", "assignee": "codex", "attempt": 1,
+            "provider_fallbacks": [
+                {"agent_id": "claude-backup", "model": "claude-sonnet-5"}],
+        }}
+        result = {"text": "built", "tokens": 1, "usd": 0}
+        with mock.patch("orchestrator.codex_live.run_builder",
+                        side_effect=RuntimeError("usage limit reached")), \
+             mock.patch("orchestrator.agents_live.run_builder",
+                        return_value=result) as fallback:
+            out = runners.run_builder(ticket, "wt")
+        self.assertEqual(out["text"], "built")
+        self.assertEqual(out["provider_failover"]["from"]["provider"], "codex")
+        self.assertEqual(out["provider_failover"]["to"]["agent_id"], "claude-backup")
+        self.assertEqual(fallback.call_args.kwargs["model"], "claude-sonnet-5")
+
+    def test_codex_non_capacity_failure_does_not_switch(self):
+        ticket = {**TICKET, "execution": {
+            "model": "codex", "assignee": "codex", "attempt": 1,
+            "provider_fallbacks": [
+                {"agent_id": "claude-backup", "model": "claude-sonnet-5"}],
+        }}
+        with mock.patch("orchestrator.codex_live.run_builder",
+                        side_effect=RuntimeError("invalid repository")), \
+             mock.patch("orchestrator.agents_live.run_builder") as fallback:
+            with self.assertRaisesRegex(RuntimeError, "invalid repository"):
+                runners.run_builder(ticket, "wt")
+        fallback.assert_not_called()
+
+    def test_non_capacity_error_in_backup_stops_the_failover_chain(self):
+        ticket = {**TICKET, "execution": {
+            "model": "codex", "assignee": "codex", "attempt": 1,
+            "provider_fallbacks": [
+                {"agent_id": "claude-backup", "model": "claude-sonnet-5"},
+                {"agent_id": "local", "model": "qwen",
+                 "endpoint": {"base": "http://localhost:11434/v1"}}],
+        }}
+        with mock.patch("orchestrator.codex_live.run_builder",
+                        side_effect=RuntimeError("usage limit reached")), \
+             mock.patch("orchestrator.agents_live.run_builder",
+                        side_effect=RuntimeError("invalid repository")), \
+             mock.patch("orchestrator.runners._openai_agent") as third:
+            with self.assertRaisesRegex(RuntimeError, "invalid repository"):
+                runners.run_builder(ticket, "wt")
+        third.assert_not_called()
+
+    def test_failed_capacity_attempt_usage_is_included_in_success(self):
+        ticket = {**TICKET, "execution": {
+            "model": "codex", "assignee": "codex", "attempt": 1,
+            "provider_fallbacks": [
+                {"agent_id": "claude-backup", "model": "claude-sonnet-5"}],
+        }}
+        error = RuntimeError("usage limit reached")
+        error.tokens, error.seconds, error.usd = 7, 2.5, 0.03
+        result = {"text": "built", "tokens": 11, "seconds": 3.0, "usd": 0.05}
+        with mock.patch("orchestrator.codex_live.run_builder", side_effect=error), \
+             mock.patch("orchestrator.agents_live.run_builder", return_value=result):
+            out = runners.run_builder(ticket, "wt")
+        self.assertEqual(out["tokens"], 18)
+        self.assertEqual(out["seconds"], 5.5)
+        self.assertAlmostEqual(out["usd"], 0.08)
+        self.assertEqual(out["provider_failover"]["failed_attempts"][0]["tokens"], 7)
+
+    def test_dispatch_builds_calibrated_cross_provider_failover_routes(self):
+        cur = mock.Mock()
+        cur.fetchall.return_value = [
+            {"id": "same-claude", "model": "claude-haiku", "reputation": {}},
+            {"id": "codex", "model": "codex", "reputation": {
+                "rep": 1.0, "optimism": 1.0, "true_cost": {"medium": 0.1}}},
+            {"id": "local", "model": "qwen", "reputation": {
+                "base_url": "http://localhost:11434/v1", "rep": 1.0,
+                "optimism": 1.0, "true_cost": {"medium": 0.05}}},
+        ]
+        routes = orch.provider_failover_routes(
+            cur, {"spec": {"difficulty": "medium"}},
+            {"assignee": "primary", "model": "claude-sonnet-5"})
+        self.assertEqual([r["agent_id"] for r in routes], ["local", "codex"])
+        self.assertEqual(routes[0]["endpoint"]["base"], "http://localhost:11434/v1")
+        self.assertEqual(cur.execute.call_args.args[1], (["builder"],))
+
+    def test_successful_switch_is_written_to_the_audit_log(self):
+        cur = mock.Mock()
+        failover = {"role": "builder", "from": {"provider": "claude"},
+                    "to": {"provider": "codex", "agent_id": "codex"},
+                    "reason": "usage limit reached", "remaining": []}
+        orch.record_provider_failover(cur, "T-1", {"provider_failover": failover})
+        sql, params = cur.execute.call_args.args
+        self.assertIn("provider.failover", sql)
+        self.assertEqual(params[0], "T-1")
+        self.assertEqual(__import__("json").loads(params[1]), failover)
 
 
 class PathSafety(unittest.TestCase):
@@ -114,8 +231,8 @@ class OpenAIBuilder(unittest.TestCase):
             self.assertIn("return n + 1", (wt / "mathx.py").read_text(encoding="utf-8"))
             self.assertGreater(res["tokens"], 0)      # usage captured from the endpoint
             self.assertEqual(res["usd"], 0.0)         # localhost endpoint is free
-            passed = subprocess.run("python -m unittest discover -q", shell=True, cwd=wt,
-                                    capture_output=True, text=True)
+            passed = subprocess.run([sys.executable, "-m", "unittest", "discover", "-q"],
+                                    cwd=wt, capture_output=True, text=True)
             self.assertEqual(passed.returncode, 0, passed.stderr)
 
     def test_per_agent_endpoint_overrides_global(self):

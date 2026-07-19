@@ -85,8 +85,12 @@ class Interview(unittest.TestCase):
         self.assertEqual(planner.parse_questions("[]"), [])
 
     def test_no_array_at_all_is_rejected(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "I have no questions"):
             planner.parse_questions("I have no questions.")
+
+    def test_empty_response_error_is_diagnostic(self):
+        with self.assertRaisesRegex(ValueError, "empty response"):
+            planner.parse_questions("")
 
     def test_interview_uses_the_injected_proposer(self):
         seen = {}

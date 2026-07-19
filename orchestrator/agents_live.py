@@ -19,6 +19,13 @@ BUILDER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash(python -m unittest*)"
 REVIEWER_TOOLS = "Read,Glob,Grep"  # adversarial reviewer: look, don't touch
 
 
+def _context_edit_rule(ticket: dict) -> str:
+    if "CONTEXT.md" in (ticket.get("spec") or {}).get("files", []):
+        return ("CONTEXT.md is explicitly owned by this ticket. Make only the documented "
+                "in-footprint update required by the goal; preserve all fleet-maintained content.")
+    return "Never edit CONTEXT.md — the fleet maintains it."
+
+
 def worker_tools(ticket: dict) -> str:
     """Permit only deterministic checks already authorized by ticket acceptance.
 
@@ -58,16 +65,31 @@ def _claude_argv() -> list[str]:
 
 def run_claude(prompt: str, cwd: str, allowed_tools: str,
                model: str | None = None, max_turns: int = 25,
-               timeout: int = 600) -> dict:
+               timeout: int = 600, json_schema: dict | None = None) -> dict:
+    # --allowedTools grants permissions but does not remove other tools from the
+    # model's tool list. Keep the advertised built-ins aligned with the grants so
+    # Claude cannot spend turns requesting a tool that will inevitably be denied.
+    visible_tools = ",".join(dict.fromkeys(
+        item.strip().split("(", 1)[0]
+        for item in allowed_tools.split(",") if item.strip()
+    ))
     argv = _claude_argv() + [
         "-p",
+        # Workers must not inherit the operator's personal plugins, hooks, or
+        # MCP servers. Besides making runs non-reproducible, an ambient tool can
+        # be advertised to the model while remaining outside allowed_tools;
+        # repeated denied calls then consume the entire turn budget.
+        "--safe-mode",
         "--output-format", "json",
         "--permission-mode", "acceptEdits",
         "--max-turns", str(max_turns),
+        "--tools", visible_tools,
         "--allowedTools", allowed_tools,
     ]
     if model:
         argv += ["--model", model]
+    if json_schema:
+        argv += ["--json-schema", json.dumps(json_schema, separators=(",", ":"))]
     started = time.monotonic()
     proc = subprocess.run(
         argv, input=prompt, cwd=cwd, capture_output=True,
@@ -88,8 +110,10 @@ def run_claude(prompt: str, cwd: str, allowed_tools: str,
         raise RuntimeError(f"claude failed (exit {proc.returncode}): "
                            f"{detail[:700]}")
     usage = data.get("usage") or {}
+    structured = data.get("structured_output")
     return {
-        "text": data.get("result", "") or "",
+        "text": (json.dumps(structured, ensure_ascii=False) if structured is not None
+                 else data.get("result", "") or ""),
         "usd": float(data.get("total_cost_usd") or 0.0),
         "tokens": int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0),
         "turns": data.get("num_turns", 0),
@@ -110,7 +134,7 @@ def builder_prompt(ticket: dict) -> str:
         "operator for permission. If a command is denied, do not repeatedly retry or seek "
         "an alternate shell—the outer harness runs it authoritatively after you return.\n"
         "- Do not touch anything listed under non-goals.\n"
-        "- Never edit CONTEXT.md — the fleet maintains it.\n"
+        f"- {_context_edit_rule(ticket)}\n"
         "- Stay inside this ticket's file footprint (the `files` list). Shared files "
         "(entry points, wiring, configs) belong to the ticket that lists them — other "
         "tickets merge in parallel, and out-of-footprint edits cause merge conflicts.\n"
@@ -241,7 +265,7 @@ def recovery_prompt(ticket: dict, issue: str) -> str:
         "then return the required final marker; the outer harness performs authoritative "
         "setup and verification after you return.\n"
         "Inspect inherited files and configuration before deciding. Preserve unrelated "
-        "work, never commit, never edit CONTEXT.md, and do not weaken tests or acceptance "
+        "work and never commit. " + _context_edit_rule(ticket) + " Do not weaken tests or acceptance "
         "checks. The harness will run deterministic verification and an independent "
         "reviewer after any resolved outcome.\n\n"
         "End with exactly one plain-text final line, without Markdown backticks: "

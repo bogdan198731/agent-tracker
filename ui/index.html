@@ -328,13 +328,14 @@
         <input id="ag-id" placeholder="New agent id (e.g. gpt-builder)" maxlength="40">
         <input id="ag-model" placeholder="Model" list="ag-models">
         <datalist id="ag-models">
+          <option value="codex"></option>
           <option value="claude-opus-4-8"></option>
           <option value="claude-sonnet-5"></option>
           <option value="claude-haiku-4-5-20251001"></option>
           <option value="gpt-4o"></option>
           <option value="ollama/qwen2.5-coder"></option>
         </datalist>
-        <input id="ag-base" placeholder="Endpoint base URL (optional; blank = Claude CLI)" list="ag-bases">
+        <input id="ag-base" placeholder="Endpoint URL (blank for Claude/Codex CLI)" list="ag-bases">
         <datalist id="ag-bases">
           <option value="https://api.openai.com/v1"></option>
           <option value="https://openrouter.ai/api/v1"></option>
@@ -440,10 +441,12 @@ function render(d){
   $("#feed").innerHTML = evs.map(e=>{
     const fresh = e.seq>prevSeq ? " fresh":"";
     let kc = ""; if(e.kind.startsWith("budget"))kc="b"; else if(e.kind.startsWith("kb"))kc="kb";
-    else if(e.kind.startsWith("bid"))kc="bid"; else if(e.kind.startsWith("human"))kc="human";
+    else if(e.kind.startsWith("bid")||e.kind==="provider.failover")kc="bid"; else if(e.kind.startsWith("human"))kc="human";
     let detail = e.kind;
     if(e.kind==="ticket.state_changed" && e.payload) detail = `${e.payload.from} -> ${e.payload.to}`;
     else if(e.kind==="bid.awarded" && e.payload) detail = `awarded ${e.payload.winner} ($${e.payload.bid})`;
+    else if(e.kind==="provider.failover" && e.payload) detail =
+      `${e.payload.role||"agent"} failover: ${e.payload.from?.provider||"?"} -> ${e.payload.to?.provider||"?"}`;
     return `<div class="ev${fresh}"><span class="time">${e.t}</span>
       <span class="tk">${e.ticket_id||""}</span><span class="k ${kc}">${detail}</span></div>`;
   }).join("") || `<div class="empty">no events yet — load a demo</div>`;

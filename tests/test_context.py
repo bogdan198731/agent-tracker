@@ -86,6 +86,9 @@ class PromptInjection(unittest.TestCase):
                                "constraints": [], "non_goals": [], "files": []},
                       "acceptance": [], "execution": {"attempt": 1}}
             prompt = agents_live.builder_prompt(ticket)
+        self.assertIn("# Product identity", prompt)
+        self.assertIn("agent work tracker and orchestration system", prompt)
+        self.assertIn("deterministic verification gates", prompt)
         self.assertIn("Project context (CONTEXT.md", prompt)
         self.assertIn("SQLite via sqlite3", prompt)
         self.assertIn("Never edit CONTEXT.md", prompt)
@@ -97,6 +100,20 @@ class PromptInjection(unittest.TestCase):
                       "acceptance": [], "execution": {"attempt": 1}}
             prompt = agents_live.builder_prompt(ticket)
         self.assertNotIn("Project context (CONTEXT.md", prompt)
+
+    def test_explicit_context_ownership_allows_only_the_ticketed_update(self):
+        with tempfile.TemporaryDirectory() as d:
+            ticket = {"id": "T-3", "title": "document launch",
+                      "spec": {"goal": "document npm run launch", "repo": d,
+                               "constraints": [], "non_goals": [],
+                               "files": ["CONTEXT.md"]},
+                      "acceptance": [], "execution": {"attempt": 1}}
+            prompt = agents_live.builder_prompt(ticket)
+        self.assertIn("CONTEXT.md is explicitly owned by this ticket", prompt)
+        self.assertNotIn("Never edit CONTEXT.md", prompt)
+        recovery = agents_live.recovery_prompt(ticket, "documentation missing")
+        self.assertIn("CONTEXT.md is explicitly owned by this ticket", recovery)
+        self.assertNotIn("never edit CONTEXT.md", recovery)
 
     def test_for_prompt_truncates(self):
         with tempfile.TemporaryDirectory() as d:

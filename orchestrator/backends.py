@@ -73,7 +73,8 @@ class LiveBackend:
                 "note": f"{res['turns']} turns, ${res['usd']:.2f}",
                 "text": res["text"], "changed_files": sandbox.changed_files(ticket),
                 **{k: res[k] for k in
-                   ("seconds", "queue_seconds", "token_usage", "model", "cli_version")
+                   ("seconds", "queue_seconds", "token_usage", "model", "cli_version",
+                    "provider_failover")
                    if k in res}}
 
     def run_checks(self, ticket: dict) -> tuple[bool, list[str]]:
@@ -88,7 +89,8 @@ class LiveBackend:
         sandbox.save_transcript(ticket["id"], attempt, "reviewer", rev["notes"])
         return {"verdict": rev["verdict"], "notes": rev["notes"],
                 "usd": rev["usd"], "tokens": rev["tokens"],
-                **{k: rev[k] for k in ("seconds", "queue_seconds", "token_usage") if k in rev}}
+                **{k: rev[k] for k in
+                   ("seconds", "queue_seconds", "token_usage", "provider_failover") if k in rev}}
 
     def recover(self, ticket: dict) -> dict:
         """Give a separate agent one repair/adjudication pass in the frozen sandbox."""
@@ -144,7 +146,8 @@ class LiveBackend:
                 "usd": res["usd"], "tokens": res["tokens"],
                 "changed_files": sandbox.changed_files(ticket),
                 **{k: res[k] for k in
-                   ("seconds", "queue_seconds", "token_usage", "model", "cli_version")
+                   ("seconds", "queue_seconds", "token_usage", "model", "cli_version",
+                    "provider_failover")
                    if k in res}}
 
     def merge(self, ticket: dict) -> dict:

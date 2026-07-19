@@ -173,6 +173,50 @@ class LiveBackend(unittest.TestCase):
 
 
 class ClaudeDiagnostics(unittest.TestCase):
+    def test_cli_worker_disables_ambient_plugins_and_mcp_servers(self):
+        response = {"is_error": False, "result": "done", "usage": {}}
+        proc = mock.Mock(returncode=0, stdout=json.dumps(response), stderr="")
+        with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
+             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc) as run:
+            agents_live.run_claude("work", ".", "Read")
+
+        argv = run.call_args.args[0]
+        self.assertIn("--safe-mode", argv)
+
+    def test_cli_only_advertises_tools_that_can_be_allowed(self):
+        response = {"is_error": False, "result": "done", "usage": {}}
+        proc = mock.Mock(returncode=0, stdout=json.dumps(response), stderr="")
+        with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
+             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc) as run:
+            agents_live.run_claude("work", ".", "Read,Bash(python -m unittest*)")
+
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Bash")
+
+    def test_cli_can_run_a_tool_free_planner_call(self):
+        response = {"is_error": False, "result": "[]", "usage": {}}
+        proc = mock.Mock(returncode=0, stdout=json.dumps(response), stderr="")
+        with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
+             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc) as run:
+            agents_live.run_claude("plan", ".", "", max_turns=2)
+
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+
+    def test_cli_returns_structured_output_as_json_text(self):
+        response = {"is_error": False, "result": "", "usage": {},
+                    "structured_output": [{"q": "Language?", "why": "stack",
+                                           "suggest": "Python"}]}
+        proc = mock.Mock(returncode=0, stdout=json.dumps(response), stderr="")
+        schema = {"type": "array"}
+        with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
+             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc) as run:
+            result = agents_live.run_claude("plan", ".", "", json_schema=schema)
+
+        argv = run.call_args.args[0]
+        self.assertIn("--json-schema", argv)
+        self.assertEqual(json.loads(result["text"]), response["structured_output"])
+
     def test_structured_cli_failure_never_becomes_an_empty_error(self):
         response = {"is_error": True, "subtype": "error_max_turns",
                     "terminal_reason": "max_turns", "permission_denials": ["Bash(npm test)"]}

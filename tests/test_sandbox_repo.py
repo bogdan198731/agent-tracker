@@ -313,6 +313,10 @@ class PlainFolder(unittest.TestCase):
                 self.assertTrue(sandbox.run_setup(ticket, folder)[0])
                 self.assertEqual(run.call_count, 1)
 
+                (folder / ".npmrc").write_text("include=dev\n", encoding="utf-8")
+                self.assertTrue(sandbox.run_setup(ticket, folder)[0])
+                self.assertEqual(run.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

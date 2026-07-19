@@ -48,7 +48,9 @@ def parse_questions(text: str) -> list[dict]:
     """The interview's JSON array — empty is legitimate (the epic was specific)."""
     m = re.search(r"\[.*\]", text, re.S)
     if not m:
-        raise ValueError("planner did not return a JSON array of questions")
+        excerpt = " ".join((text or "").strip().split())[:240]
+        raise ValueError("planner did not return a JSON array of questions" +
+                         (f": {excerpt}" if excerpt else " (empty response)"))
     qs = json.loads(m.group(0))
     if not isinstance(qs, list):
         raise ValueError("planner returned a non-list for questions")

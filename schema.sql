@@ -143,6 +143,14 @@ create table agents (
   active     boolean not null default true
 );
 
+-- Codex is a built-in CLI-backed builder. Preserve any operator customization
+-- when the schema is reapplied.
+insert into agents (id, role, model, reputation, active)
+values ('codex', 'builder', 'codex',
+        '{"rep": 1.0, "optimism": 1.0, "true_cost": {"easy": 0.05, "medium": 0.10, "hard": 0.15}}'::jsonb,
+        true)
+on conflict (id) do nothing;
+
 create table kb_entries (
   id            text primary key,
   title         text not null,

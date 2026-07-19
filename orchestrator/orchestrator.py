@@ -28,7 +28,7 @@ try:
 except ImportError:  # pragma: no cover
     raise SystemExit('the DB-backed orchestrator needs: pip install "psycopg[binary]"')
 
-from . import backends, context, dispatcher, marketplace, pool, postmortem, rails
+from . import backends, context, dispatcher, marketplace, pool, postmortem, rails, runners
 
 DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
 LIVE = os.environ.get("AGENT_TRACKER_LIVE") == "1"
@@ -103,6 +103,55 @@ def pinned_routing(cur, t: dict) -> dict | None:
         routing["endpoint"] = {"base": rep.get("base_url"), "price": rep.get("price_per_mtok")}
     print(f"  [{t['id']}] dispatch pinned by human -> {aid}")
     return routing
+
+
+def provider_failover_routes(cur, t: dict, routing: dict,
+                             roles: tuple[str, ...] = ("builder",)) -> list[dict]:
+    """Active agents on other providers, cheapest calibrated route first."""
+    current_provider = runners.provider_key(routing.get("model"), routing.get("endpoint"))
+    current_agent = routing.get("assignee")
+    difficulty = (t.get("spec") or {}).get("difficulty", "medium")
+    cur.execute(
+        "select id, model, reputation from agents where active and role = any(%s)",
+        (list(roles),),
+    )
+    candidates = []
+    for row in cur.fetchall():
+        agent = dict(row)
+        rep = agent.get("reputation") or {}
+        candidate_endpoint = ({"base": rep.get("base_url"),
+                               "price": rep.get("price_per_mtok")}
+                              if rep.get("base_url") else {})
+        provider = runners.provider_key(agent.get("model"), candidate_endpoint)
+        if agent.get("id") == current_agent or provider == current_provider:
+            continue
+        cost = float((rep.get("true_cost") or {}).get(difficulty, 2.5))
+        score = cost * float(rep.get("optimism", 1.0)) * float(
+            rep.get("rep", marketplace.NEUTRAL_REPUTATION))
+        route = {"agent_id": agent["id"], "model": agent["model"]}
+        if candidate_endpoint:
+            route["endpoint"] = candidate_endpoint
+        candidates.append((score, agent["id"], route))
+    # One route per quota boundary prevents retrying several models against one
+    # exhausted account; OpenAI-compatible endpoints are separated by host.
+    out, seen = [], set()
+    for _, _, route in sorted(candidates):
+        provider = runners.provider_key(route["model"], route.get("endpoint"))
+        if provider not in seen:
+            seen.add(provider)
+            out.append(route)
+    return out
+
+
+def record_provider_failover(cur, ticket_id: str | None, result: dict) -> None:
+    failover = result.get("provider_failover")
+    if not failover:
+        return
+    cur.execute(
+        """insert into events (ticket_id, kind, payload, actor)
+           values (%s, 'provider.failover', %s::jsonb, 'system:provider-router')""",
+        (ticket_id, json.dumps(failover)),
+    )
 
 
 def update_agent_reputation(cur, t: dict) -> None:
@@ -253,6 +302,8 @@ def advance(cur, t: dict) -> int:
             return 0
         routing = pinned_routing(cur, t) or (
             run_auction(cur, t) if MARKET else BACKEND.dispatch_routing(t))
+        if BACKEND.live:
+            routing["provider_fallbacks"] = provider_failover_routes(cur, t, routing)
         transition(cur, tid, "dispatched", "system:dispatcher", {"execution": routing})
 
     elif state == "queued":
@@ -309,6 +360,7 @@ def advance(cur, t: dict) -> int:
                         "note": f"builder crashed: {result}"})
             return 1
         print(f"  [{tid}] builder: {result['note']}")
+        record_provider_failover(cur, tid, result)
         cur.execute("select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int)",
                     (tid, attempt, result["tokens"], result["usd"],
                      max(0, round(result.get("seconds", 0)))))
@@ -318,13 +370,23 @@ def advance(cur, t: dict) -> int:
             run_meta = {k: result[k] for k in
                         ("seconds", "queue_seconds", "token_usage", "model", "cli_version")
                         if k in result}
-            transition(cur, tid, "verification_requested",
-                       f"agent:{execution['assignee']}",
-                       {"execution": {
+            execution_update = {
                            "actual_files": result.get("changed_files", []),
                            "no_change": not result["diff_nonempty"],
                            "last_run": run_meta,
-                       },
+                       }
+            failover = result.get("provider_failover")
+            if failover:
+                selected = failover["to"]
+                execution_update.update({
+                    "assignee": selected.get("agent_id"),
+                    "model": selected.get("model"),
+                    "endpoint": selected.get("endpoint") or {},
+                    "provider_fallbacks": failover.get("remaining") or [],
+                })
+            transition(cur, tid, "verification_requested",
+                       f"agent:{execution_update.get('assignee') or execution['assignee']}",
+                       {"execution": execution_update,
                         "note": ("no diff; verifying that the requested outcome already exists"
                                  if not result["diff_nonempty"] else "build complete")})
 
@@ -365,6 +427,7 @@ def advance(cur, t: dict) -> int:
                         "note": f"reviewer crashed: {rev}"})
             return 1
         if BACKEND.live:  # the reviewer is a real call — meter it against the budget too
+            record_provider_failover(cur, tid, rev)
             print(f"  [{tid}] reviewer: {rev['verdict']} (${rev['usd']:.2f})")
             cur.execute("select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int, 'reviewer')",
                         (tid, attempt, rev["tokens"], rev["usd"],
@@ -506,6 +569,7 @@ def advance(cur, t: dict) -> int:
             return 1
 
         if BACKEND.live:
+            record_provider_failover(cur, tid, recovery)
             cur.execute(
                 "select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int, 'recovery')",
                 (tid, attempt, recovery["tokens"], recovery["usd"],

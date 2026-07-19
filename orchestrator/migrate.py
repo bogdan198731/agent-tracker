@@ -20,6 +20,14 @@ except ImportError:  # pragma: no cover
 DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
 
 DDL = """
+-- Register the built-in Codex CLI lane without replacing operator-tuned costs,
+-- model selection, reputation, or active state on an existing installation.
+insert into agents (id, role, model, reputation, active)
+values ('codex', 'builder', 'codex',
+        '{"rep": 1.0, "optimism": 1.0, "true_cost": {"easy": 0.05, "medium": 0.10, "hard": 0.15}}'::jsonb,
+        true)
+on conflict (id) do nothing;
+
 create table if not exists lint_rules (
   id            text primary key,
   description   text not null,
@@ -116,7 +124,7 @@ def main() -> None:
     with psycopg.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute(DDL)
         conn.commit()
-        print("migrations applied (lint rules, spend roles, recovery transitions)")
+        print("migrations applied (Codex agent, lint rules, spend roles, recovery transitions)")
 
 
 if __name__ == "__main__":

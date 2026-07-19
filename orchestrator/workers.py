@@ -72,9 +72,9 @@ def spawn_real_builder(ticket: dict, sandbox_path: str) -> None:
         async for message in query(prompt=render_prompt(ticket), options=options):
             meter_tokens(ticket, message)      # feeds record_spend() in the DB
 
-    The prompt is rendered from spec + acceptance + review_notes ONLY — the
-    ticket is the prompt (design doc, principle 2). The builder's exit does
-    not transition the ticket; it merely *requests* verification.
+    The prompt carries the product identity plus spec + acceptance + review_notes —
+    the ticket remains the work contract (design doc, principle 2). The builder's
+    exit does not transition the ticket; it merely *requests* verification.
     """
     raise NotImplementedError("simulation only — see docstring for the real wiring")
 
@@ -83,6 +83,11 @@ def render_prompt(ticket: dict) -> str:
     """The ticket, serialized as the builder's entire world."""
     spec = ticket["spec"]
     lines = [
+        "# Product identity",
+        "You are working inside an agent work tracker and orchestration system, not a generic task app.",
+        "Preserve ticket-as-work-contract semantics, deterministic verification gates, auditable events,",
+        "sandbox isolation, safe concurrency, budgets, escalation paths, and human control.",
+        "",
         f"# {ticket['id']}: {ticket['title']}",
         "",
         f"## Goal\n{spec.get('goal', '')}",

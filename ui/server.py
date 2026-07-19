@@ -376,7 +376,49 @@ def calibrate_agent(conn, aid: str) -> dict:
     return {"started": True}
 
 
-def epic_questions(data: dict) -> dict:
+def _planner_proposer(conn) -> tuple[object, list[dict]]:
+    """Roster-aware, stateful proposer for one planning request.
+
+    If a provider reaches capacity during stack selection, later decomposition
+    calls in the same request stay on the selected fallback instead of retrying
+    the exhausted account.
+    """
+    routing = {"assignee": "planner-1",
+               "model": os.environ.get("AGENT_TRACKER_PLANNER_MODEL"),
+               "endpoint": {}}
+    with conn.cursor(row_factory=dict_row) as cur:
+        routing["provider_fallbacks"] = orch.provider_failover_routes(
+            cur, {"spec": {"difficulty": "medium"}}, routing,
+            roles=("planner", "builder"))
+    failovers: list[dict] = []
+
+    def propose(prompt: str) -> str:
+        captured: list[dict] = []
+        text = runners.run_planner(prompt, routing, captured.append)
+        if captured:
+            failover = captured[-1]
+            failovers.extend(captured)
+            selected = failover["to"]
+            routing.update({"assignee": selected.get("agent_id"),
+                            "model": selected.get("model"),
+                            "endpoint": selected.get("endpoint") or {},
+                            "provider_fallbacks": failover.get("remaining") or []})
+        return text
+
+    return propose, failovers
+
+
+def _record_planner_failovers(conn, failovers: list[dict],
+                              ticket_id: str | None = None) -> None:
+    if not failovers:
+        return
+    with conn.cursor() as cur:
+        for failover in failovers:
+            orch.record_provider_failover(
+                cur, ticket_id, {"provider_failover": failover})
+
+
+def epic_questions(conn, data: dict) -> dict:
     """Stage one of planning: the planner agent reads the epic and asks the human
     the questions whose answers would most change the plan (language, storage,
     architecture...). One LLM call; no DB writes until the plan itself."""
@@ -384,7 +426,11 @@ def epic_questions(data: dict) -> dict:
     if not goal:
         raise ValueError("epic goal is required")
     n = max(1, min(8, int(data.get("max_questions") or 5)))
-    return {"questions": planner.interview(goal, runners.run_planner, n)}
+    propose, failovers = _planner_proposer(conn)
+    questions = planner.interview(goal, propose, n)
+    _record_planner_failovers(conn, failovers)
+    conn.commit()
+    return {"questions": questions}
 
 
 def plan_epic(conn, data: dict) -> dict:
@@ -413,13 +459,15 @@ def plan_epic(conn, data: dict) -> dict:
                         from tickets where id ~ '^EPIC-\d+$'""")
         epic_id = f"EPIC-{cur.fetchone()['n']}"
 
-    tickets = planner.plan(epic_id, goal, runners.run_planner, repo, max_tickets, answers,
-                           stack_choice)
+    propose, failovers = _planner_proposer(conn)
+    tickets = planner.plan(epic_id, goal, propose, repo, max_tickets, answers, stack_choice)
     if not tickets:
         raise ValueError("the planner produced no tickets")
     resolved_stack = (tickets[0].get("spec") or {}).get("stack")
 
     with conn.cursor() as cur:
+        planner_actor = (f"agent:{failovers[-1]['to'].get('agent_id')}"
+                         if failovers else "agent:planner-1")
         espec = {"goal": goal}
         if repo:
             espec["repo"] = repo
@@ -431,9 +479,13 @@ def plan_epic(conn, data: dict) -> dict:
             """insert into tickets (id, type, title, created_by, state, spec, acceptance, budget, risk)
                values (%s,'epic',%s,'human:ui','done',%s::jsonb,'[]'::jsonb,%s::jsonb,'{}'::jsonb)""",
             (epic_id, goal[:80], json.dumps(espec), json.dumps(BUDGET)))
+        for failover in failovers:
+            orch.record_provider_failover(
+                cur, epic_id, {"provider_failover": failover})
         cur.execute("""insert into events (ticket_id, kind, payload, actor)
-                       values (%s,'epic.planned',%s::jsonb,'agent:planner-1')""",
-                    (epic_id, json.dumps({"tickets": [t["id"] for t in tickets]})))
+                       values (%s,'epic.planned',%s::jsonb,%s)""",
+                    (epic_id, json.dumps({"tickets": [t["id"] for t in tickets]}),
+                     planner_actor))
         for t in tickets:
             links = {"blocks": [], "blocked_by": t["blocked_by"], "relates": []}
             cur.execute(
@@ -442,8 +494,8 @@ def plan_epic(conn, data: dict) -> dict:
                            '{"level":"low","irreversible":false}'::jsonb,%s::jsonb)""",
                 (t["id"], t["title"], epic_id, json.dumps(t["spec"]),
                  json.dumps(t["acceptance"]), json.dumps(BUDGET), json.dumps(links)))
-            cur.execute("insert into events (ticket_id, kind, actor) values (%s,'ticket.created','agent:planner-1')",
-                        (t["id"],))
+            cur.execute("insert into events (ticket_id, kind, actor) values (%s,'ticket.created',%s)",
+                        (t["id"], planner_actor))
     conn.commit()
     if repo:  # seed the project's CONTEXT.md so the first builder already knows the decisions
         with conn.cursor(row_factory=dict_row) as cur:
@@ -848,7 +900,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/epic":
                     self._json({"ok": True, **plan_epic(conn, self._body())})
                 elif path == "/api/epic/questions":
-                    self._json({"ok": True, **epic_questions(self._body())})
+                    self._json({"ok": True, **epic_questions(conn, self._body())})
                 elif path == "/api/agent":
                     self._json({"ok": True, **create_agent(conn, self._body())})
                 elif path == "/api/agent/delete":

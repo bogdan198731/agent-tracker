@@ -16,6 +16,12 @@ _SANDBOX_BIN = Path.home() / ".codex" / ".sandbox-bin" / "codex.exe"
 _CODEX_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("AGENT_TRACKER_CODEX_WIP", "1"))))
 _HEALTH_LOCK = threading.Lock()
 _HEALTH_CACHE: tuple[float, dict] | None = None
+_SANDBOX_FAILURE_MARKERS = (
+    "orchestrator_helper_launch_failed",
+    "codex-windows-sandbox-setup.exe is missing",
+    "sandbox helper itself is unavailable",
+    "fs sandbox helper failed",
+)
 
 
 class CodexError(RuntimeError):
@@ -45,6 +51,18 @@ def retryable(exc: BaseException) -> bool:
 
 def codex_exe() -> str:
     override = os.environ.get("AGENT_TRACKER_CODEX_EXE")
+    # Codex Desktop may export its WindowsApps package path as an override even
+    # though Windows denies that alias to child/background processes. Treat that
+    # particular value as a last-resort candidate, not a trusted explicit path.
+    packaged_override = bool(override and "\\windowsapps\\" in override.lower())
+    if override and not packaged_override:
+        return override
+    # The Microsoft Store app execution alias returned by PATH can exist while
+    # service/background processes are forbidden to execute it (WinError 5).
+    # Codex Desktop installs a normal executable specifically for sandboxed and
+    # child-process use; prefer it when present.
+    if _SANDBOX_BIN.is_file():
+        return str(_SANDBOX_BIN)
     if override:
         return override
     exe = shutil.which("codex")
@@ -54,8 +72,6 @@ def codex_exe() -> str:
             if os.path.exists(cmd):
                 exe = cmd
         return exe
-    if _SANDBOX_BIN.exists():
-        return str(_SANDBOX_BIN)
     raise CodexError("codex CLI not found on PATH; install it or set AGENT_TRACKER_CODEX_EXE")
 
 
@@ -178,6 +194,39 @@ def _diagnostic(blob: str) -> str:
     return ""
 
 
+def _sandbox_failure(blob: str) -> str | None:
+    """Recognize tool infrastructure failures that Codex may exit 0 after reporting."""
+    lower = blob.lower()
+    if any(marker in lower for marker in _SANDBOX_FAILURE_MARKERS):
+        return ("Codex Windows sandbox infrastructure failed; no agent edits can be "
+                "trusted. Ensure codex-windows-sandbox-setup.exe, "
+                "codex-command-runner.exe, and codex-code-mode-host.exe are beside "
+                "the selected codex.exe.")
+    return None
+
+
+def _missing_companions(exe: str) -> list[str]:
+    """The Desktop child-process copy must carry the helpers shipped with Codex."""
+    path = Path(exe)
+    if path.parent.name.lower() != ".sandbox-bin":
+        return []
+    required = ("codex-windows-sandbox-setup.exe", "codex-command-runner.exe",
+                "codex-code-mode-host.exe")
+    return [name for name in required if not (path.parent / name).is_file()]
+
+
+def _codex_env() -> dict[str, str]:
+    """Expose the tracker's fast search tool to Codex's PowerShell subprocesses."""
+    env = os.environ.copy()
+    rg = shutil.which("rg")
+    if rg:
+        rg_dir = str(Path(rg).parent)
+        current = env.get("PATH", "")
+        if rg_dir.lower() not in {p.lower() for p in current.split(os.pathsep)}:
+            env["PATH"] = rg_dir + os.pathsep + current
+    return env
+
+
 def run_codex(prompt: str, cwd: str, sandbox: str = "workspace-write",
               model: str | None = None, timeout: int | None = None,
               log: Path | None = None) -> dict:
@@ -216,8 +265,15 @@ def run_codex(prompt: str, cwd: str, sandbox: str = "workspace-write",
             proc = subprocess.Popen(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", creationflags=creationflags,
-                **kwargs,
+                env=_codex_env(), **kwargs,
             )
+        except OSError as exc:
+            cleanup_output()
+            hint = (" Set AGENT_TRACKER_CODEX_EXE to a directly executable codex.exe "
+                    "path; Microsoft Store WindowsApps aliases may reject background "
+                    "processes.") if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 5 else ""
+            raise CodexError(f"could not start Codex CLI '{exe}': {exc}.{hint}",
+                             queue_seconds=queue_seconds) from exc
         except Exception:
             cleanup_output()
             raise
@@ -256,6 +312,12 @@ def run_codex(prompt: str, cwd: str, sandbox: str = "workspace-write",
 
         seconds = time.monotonic() - started
         stdout, stderr = "".join(stdout_lines), "".join(stderr_lines)
+        infrastructure_error = _sandbox_failure(stderr + "\n" + stdout)
+        if infrastructure_error:
+            cleanup_output()
+            raise CodexError(infrastructure_error, seconds=seconds,
+                             tokens=_usage_from_events(stdout)["total_tokens"],
+                             queue_seconds=queue_seconds)
         if proc.returncode != 0:
             blob = (stderr or stdout).strip()
             cleanup_output()
@@ -302,6 +364,10 @@ def health(force: bool = False, ttl: int = 60) -> dict:
             return dict(_HEALTH_CACHE[1])
         try:
             exe = codex_exe()
+            missing = _missing_companions(exe)
+            if missing:
+                raise CodexError("Codex child-process installation is incomplete; missing: "
+                                 + ", ".join(missing))
             version_proc = _probe([exe, "--version"])
             version = (version_proc.stdout or version_proc.stderr).strip().splitlines()
             if version_proc.returncode != 0:

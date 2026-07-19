@@ -191,6 +191,10 @@ recorded. Tune `AGENT_TRACKER_CODEX_TIMEOUT` (seconds, default 900) and
 tracker is running inside a sandbox that cannot write the Codex home; run the server in
 a normal terminal or set `CODEX_HOME` to a writable, authenticated location.
 
+The idempotent migration registers an active builder named `codex` using the local Codex
+CLI. It never overwrites an existing agent with that id. Authenticate once with
+`codex login`; the Agents panel health dot confirms whether the tracker can use it.
+
 Verified credential-free: `python demo_openai_live.py` runs a **non-Claude** agent through
 the whole system against a local mock endpoint (`tests/mock_openai.py`) — it won the auction,
 drove the OpenAI function-calling loop (write file → run tests → done), passed the CI gate,
@@ -267,9 +271,17 @@ builder and reviewer transcripts, and their usage is recorded with spend role `r
 New tickets default to an 8M-token/90-minute envelope so all three bounded cycles and
 their independent reviews can finish. A human-authorized requeue starts a fresh budget
 enforcement window while the lifetime spend ledger remains intact for analytics.
-If Claude reports a temporary usage/rate/capacity limit, builder, reviewer, and recovery
-roles automatically fail over to the locally authenticated Codex CLI. Set
-`AGENT_TRACKER_FALLBACK_MODEL=` to disable this or `codex/<model>` to pin the fallback.
+When a planner, builder, reviewer, or recovery provider reports a usage, quota, rate,
+overload, or capacity limit, the router automatically tries active Agents-panel entries on other
+quota boundaries. Claude and Codex are distinct providers; OpenAI-compatible agents are
+separated by endpoint host, so a local Ollama server can take over from OpenAI or
+OpenRouter. Candidates are ordered by calibrated expected cost. A successful switch is
+recorded as `provider.failover`, and for builders the selected agent becomes the ticket's
+active route for later phases. Multi-call planning requests also keep the selected fallback
+for their remaining stack-selection/decomposition calls. Implementation, permission, sandbox, and validation errors
+do **not** trigger provider hopping. `AGENT_TRACKER_FALLBACK_MODEL` remains as a legacy
+Claude fallback when no suitable roster route exists; set it to an empty string to
+disable that fallback or to `codex/<model>` to pin it.
 
 ## Live mode from the database (both rails joined)
 

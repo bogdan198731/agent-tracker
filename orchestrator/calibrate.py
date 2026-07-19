@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from . import runners, sandbox
+from .commands import command_env, resolve_argv
 
 STUB = "def clamp(n, lo, hi):\n    raise NotImplementedError\n"
 TEST = (
@@ -45,6 +46,7 @@ def bench_ticket(agent_id: str, model: str, base: str | None = None) -> dict:
                  "files": ["clamp.py"], "difficulty": "easy",
                  "constraints": [], "non_goals": []},
         "acceptance": [{"kind": "command", "run": "python -m unittest discover -q",
+                        "argv": ["python", "-m", "unittest", "discover", "-q"],
                         "expect": "exit 0"}],
         "execution": {"model": model, "attempt": 1, "assignee": agent_id,
                       "endpoint": {"base": base} if base else {}},
@@ -76,8 +78,10 @@ def run(agent_id: str, model: str, base: str | None = None) -> dict:
         res = runners.run_builder(bench_ticket(agent_id, model, base), str(wt.resolve()))
         seconds = round(time.monotonic() - t0, 2)
 
-        graded = subprocess.run("python -m unittest discover -q", shell=True, cwd=wt,
-                                capture_output=True, text=True, timeout=120)
+        graded = subprocess.run(
+            resolve_argv(["python", "-m", "unittest", "discover", "-q"], wt),
+            cwd=wt, capture_output=True, text=True, timeout=120,
+            env=command_env())
     finally:
         shutil.rmtree(wt, ignore_errors=True)
     passed = graded.returncode == 0

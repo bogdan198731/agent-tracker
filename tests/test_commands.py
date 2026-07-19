@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,6 +27,10 @@ class ResolveArgv(unittest.TestCase):
         with mock.patch("orchestrator.commands.shutil.which", return_value=None):
             with self.assertRaisesRegex(FileNotFoundError, "missing-tool"):
                 resolve_argv(["missing-tool", "test"])
+
+    def test_packaged_runtime_is_the_python_fallback(self):
+        with mock.patch("orchestrator.commands.shutil.which", return_value=None):
+            self.assertEqual(resolve_argv(["python", "-V"]), [sys.executable, "-V"])
 
 
 if __name__ == "__main__":
