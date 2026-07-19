@@ -63,6 +63,14 @@ insert into allowed_transitions (from_state, to_state, trigger_name, actor) valu
 on conflict (from_state, trigger_name) do update
 set to_state = excluded.to_state, actor = excluded.actor;
 
+-- dependents of an abandoned ticket escalate to the human gate instead of
+-- waiting forever at the dispatch gate for a dependency that can never be 'done'
+insert into allowed_transitions (from_state, to_state, trigger_name, actor) values
+  ('draft', 'escalated', 'dependency_abandoned', 'system'),
+  ('ready', 'escalated', 'dependency_abandoned', 'system')
+on conflict (from_state, trigger_name) do update
+set to_state = excluded.to_state, actor = excluded.actor;
+
 -- the 5-arg record_spend is replaced by a 6-arg version with a defaulted role;
 -- drop the old overload so calls stay unambiguous
 drop function if exists record_spend(text, int, bigint, numeric, int);
@@ -124,7 +132,8 @@ def main() -> None:
     with psycopg.connect(DSN) as conn, conn.cursor() as cur:
         cur.execute(DDL)
         conn.commit()
-        print("migrations applied (Codex agent, lint rules, spend roles, recovery transitions)")
+        print("migrations applied (Codex agent, lint rules, spend roles, recovery "
+              "transitions, dead-dependency escalation)")
 
 
 if __name__ == "__main__":

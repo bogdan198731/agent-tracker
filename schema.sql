@@ -91,6 +91,8 @@ insert into allowed_transitions (from_state, to_state, trigger_name, actor) valu
   ('blocked',     'verifying',   'recovery_completed',      'agent'),
   ('blocked',     'escalated',   'triage_escalated',        'agent'),
   ('blocked',     'queued',      'dependency_resolved',     'system'),
+  ('draft',       'escalated',   'dependency_abandoned',    'system'),
+  ('ready',       'escalated',   'dependency_abandoned',    'system'),
   ('escalated',   'ready',       'human_resolved',          'human'),
   ('escalated',   'abandoned',   'human_abandoned',         'human');
 

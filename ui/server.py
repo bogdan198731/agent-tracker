@@ -597,13 +597,38 @@ def reset(conn) -> None:
                 shutil.rmtree(child, ignore_errors=True)
 
 
+def _drop_dead_dependencies(cur, ticket: dict) -> list[str]:
+    """A human re-queue is an explicit decision to run without the dead work: strip
+    blocked_by links to abandoned tickets (they can never reach 'done', so the
+    dispatch gate would hold this ticket forever) and log the edit as an event."""
+    links = dict(ticket.get("links") or {})
+    deps = [d for d in (links.get("blocked_by") or []) if d]
+    if not deps:
+        return []
+    cur.execute("select id from tickets where id = any(%s) and state = 'abandoned'",
+                (deps,))
+    dead = sorted(r["id"] for r in cur.fetchall())
+    if not dead:
+        return []
+    links["blocked_by"] = [d for d in deps if d not in dead]
+    cur.execute("update tickets set links = %s::jsonb where id = %s",
+                (json.dumps(links), ticket["id"]))
+    cur.execute("""insert into events (ticket_id, kind, payload, actor)
+                   values (%s, 'ticket.dependency_dropped', %s::jsonb, 'human:ui')""",
+                (ticket["id"], json.dumps({"dropped": dead,
+                                           "reason": "abandoned dependency; human re-queued"})))
+    return dead
+
+
 def resolve(conn, ticket_id: str) -> None:
     """Human unblocks an escalated ticket: raise its budget and send it back to ready."""
     with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute("select id, spec, execution from tickets where id = %s", (ticket_id,))
+        cur.execute("select id, spec, execution, links from tickets where id = %s",
+                    (ticket_id,))
         ticket = cur.fetchone()
         if ticket is None:
             raise ValueError(f"no such ticket: {ticket_id}")
+        _drop_dead_dependencies(cur, ticket)
         resume = sandbox.resumable(ticket)
         cur.execute("""update tickets
                        set budget = budget || '{"tokens":999999999,"wall_clock_minutes":999999,
@@ -665,14 +690,16 @@ def update_ticket(conn, data: dict) -> dict:
             cur.execute("""insert into events (ticket_id, kind, payload, actor)
                            values (%s,'ticket.spec_edited',%s::jsonb,'human:ui')""",
                         (tid, json.dumps(changed)))
-        requeued = False
+        requeued, dropped = False, []
         if data.get("requeue") and t["state"] == "escalated":
+            dropped = _drop_dead_dependencies(cur, t)
             resume = sandbox.resumable(t)
             cur.execute("select transition_ticket(%s,'human_resolved','human:ui',%s::jsonb)",
                         (tid, json.dumps({"execution": {"resume_sandbox": resume}})))
             requeued = True
     conn.commit()
-    return {"id": tid, "changed": sorted(changed), "requeued": requeued}
+    return {"id": tid, "changed": sorted(changed), "requeued": requeued,
+            "dropped_deps": dropped}
 
 
 def abandon(conn, ticket_id: str) -> None:

@@ -69,6 +69,7 @@ class Trigger(str, Enum):
     BUDGET_EXHAUSTED = "budget_exhausted"
     TRIAGE_ESCALATED = "triage_escalated"
     DEPENDENCY_RESOLVED = "dependency_resolved"
+    DEPENDENCY_ABANDONED = "dependency_abandoned"
     HUMAN_RESOLVED = "human_resolved"
     HUMAN_ABANDONED = "human_abandoned"
 
@@ -233,6 +234,16 @@ TRANSITIONS: tuple[Transition, ...] = (
         State.BLOCKED, State.QUEUED, Trigger.DEPENDENCY_RESOLVED, Actor.SYSTEM,
         requires=("blocked_by_empty",),
         side_effects=("optionally top up budget per policy",),
+    ),
+    # A dependency that was abandoned can never reach `done`, so its dependents
+    # would wait at the dispatch gate forever. They go to the human instead: only
+    # a human may decide to drop the dead link, respec, or abandon the dependents.
+    *(
+        Transition(
+            s, State.ESCALATED, Trigger.DEPENDENCY_ABANDONED, Actor.SYSTEM,
+            side_effects=("summarize the dead dependency for the human",),
+        )
+        for s in (State.DRAFT, State.READY)
     ),
     Transition(
         State.ESCALATED, State.READY, Trigger.HUMAN_RESOLVED, Actor.HUMAN,

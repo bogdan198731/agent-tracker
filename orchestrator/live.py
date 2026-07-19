@@ -18,6 +18,7 @@ import subprocess
 from pathlib import Path
 
 from . import agents_live, rails, workers
+from .sandbox import integration_branch
 from .state_machine import Actor, GuardContext, State, Trigger, apply
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -164,7 +165,7 @@ def main() -> None:
                 step(t, Trigger.TRIAGE_ESCALATED, Actor.AGENT)
 
         elif t["state"] == State.IN_REVIEW:
-            diff = git(["diff", "main...HEAD"], worktree).stdout
+            diff = git(["diff", f"{integration_branch(TOYREPO)}...HEAD"], worktree).stdout
             print(f"  [{t['id']}] reviewer examining {len(diff.splitlines())}-line diff ...")
             rev = agents_live.run_reviewer(t, str(worktree), diff)
             spent_usd += rev["usd"]

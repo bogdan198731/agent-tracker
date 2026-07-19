@@ -1,6 +1,7 @@
 """Git worktree sandboxes on toyrepo — shared by live.py and the live backend.
 
-One sandbox per ticket: a worktree on a `tickets/<id>` branch cut from main.
+One sandbox per ticket: a worktree on a `tickets/<id>` branch cut from the
+repo's integration branch (whatever it has checked out — main, master, trunk).
 The worktree persists on disk between orchestrator ticks (state lives on the
 filesystem + the DB, never in the loop process). All git plumbing lives here so
 there is exactly one source of truth for how a ticket touches the repo.
@@ -48,6 +49,18 @@ def is_git_repo(repo: Path) -> bool:
     return (repo / ".git").exists()
 
 
+def integration_branch(repo: Path) -> str:
+    """The branch ticket work is cut from and merges back into: whatever the target
+    repo has checked out. Never assume 'main' — plain `git init` still creates
+    'master' unless init.defaultBranch says otherwise, and user repos may use
+    anything. Falls back to 'main' for an unreadable or detached-HEAD repo."""
+    head = _git(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+    name = head.stdout.strip()
+    if head.returncode != 0 or not name or name == "HEAD":
+        return "main"
+    return name
+
+
 def workdir(ticket: dict) -> Path:
     """Where the agent edits: an isolated git worktree, or — for a plain (non-git)
     folder — the folder itself (edits happen in place, no branch/merge)."""
@@ -81,7 +94,7 @@ def conflicted_files(ticket_id: str) -> list[str]:
 
 
 def create(ticket_id: str, repo: Path = TOYREPO) -> Path:
-    """Fresh worktree + branch cut from the repo's main. Removes any leftover first —
+    """Fresh worktree + branch cut from the repo's checked-out branch. Removes any leftover first —
     including debris from a crashed/interrupted run: a worktree dir git no longer
     registers (worktree remove refuses those, so rmtree it), stale worktree metadata,
     and the old branch. Without this, one interrupted run wedges every retry."""
@@ -180,8 +193,9 @@ def run_acceptance(ticket: dict, cwd: Path | None = None) -> tuple[bool, list[st
     return _run_stage(ticket, "verify", cwd)
 
 
-def diff(ticket_id: str) -> str:
-    return _git(["diff", "main...HEAD"], worktree_path(ticket_id)).stdout
+def diff(ticket_id: str, repo: Path = TOYREPO) -> str:
+    base = integration_branch(repo)
+    return _git(["diff", f"{base}...HEAD"], worktree_path(ticket_id)).stdout
 
 
 class MergeConflict(RuntimeError):
@@ -202,13 +216,14 @@ def _merge_checked(ticket_id: str, title: str, repo: Path, ticket: dict) -> dict
     without asking a human to reconstruct the merged state.
     """
     branch = branch_name(ticket_id)
+    base = integration_branch(repo)
     before = _git(["rev-parse", "HEAD"], repo).stdout.strip()
     merged = _git(["merge", "--no-ff", branch, "-m", f"Merge {ticket_id}: {title}"], repo)
     if merged.returncode != 0:
-        _git(["merge", "--abort"], repo)          # leave main exactly as it was
+        _git(["merge", "--abort"], repo)          # leave the integration branch as it was
         blob = (merged.stdout + merged.stderr).lower()
         if "conflict" in blob:
-            raise MergeConflict(f"{ticket_id} conflicts with main: "
+            raise MergeConflict(f"{ticket_id} conflicts with {base}: "
                                 f"{(merged.stdout + merged.stderr).strip()[:300]}")
         raise RuntimeError(f"merge failed for {ticket_id}: {merged.stderr}")
     green, failures = run_acceptance(ticket, repo)
@@ -245,12 +260,13 @@ def merge(ticket_id: str, title: str, repo: Path = TOYREPO) -> bool:
 
 
 def reconcile(ticket_id: str, repo: Path = TOYREPO) -> list[str]:
-    """Merge main INTO the ticket's worktree, leaving conflict markers for the
-    agent to edit — agents edit files; the harness runs the git. Returns the
-    conflicted files ([] = merged clean). The agent's next commit completes the
-    merge (git commits with MERGE_HEAD present)."""
+    """Merge the integration branch INTO the ticket's worktree, leaving conflict
+    markers for the agent to edit — agents edit files; the harness runs the git.
+    Returns the conflicted files ([] = merged clean). The agent's next commit
+    completes the merge (git commits with MERGE_HEAD present)."""
     wt = worktree_path(ticket_id)
-    merged = _git(["merge", "main", "-m", f"reconcile {ticket_id} with main"], wt)
+    base = integration_branch(repo)
+    merged = _git(["merge", base, "-m", f"reconcile {ticket_id} with {base}"], wt)
     if merged.returncode == 0:
         return []
     files = [f for f in _git(["diff", "--name-only", "--diff-filter=U"], wt)
@@ -329,7 +345,7 @@ def review_diff(ticket: dict) -> str:
     """A unified diff of the change, for the reviewer — from git, or snapshot vs now."""
     repo = repo_for(ticket)
     if is_git_repo(repo):
-        return diff(ticket["id"])
+        return diff(ticket["id"], repo)
     before = json.loads(_snapshot_file(ticket["id"]).read_text(encoding="utf-8"))
     after, out = _snapshot(repo), []
     for path in sorted(set(before) | set(after)):
@@ -353,8 +369,9 @@ def changed_files(ticket: dict) -> list[str]:
     """Return the files actually changed by this attempt, never the predicted list."""
     repo = repo_for(ticket)
     if is_git_repo(repo):
+        base = integration_branch(repo)
         return [line.strip() for line in
-                _git(["diff", "--name-only", "main...HEAD"], worktree_path(ticket["id"]))
+                _git(["diff", "--name-only", f"{base}...HEAD"], worktree_path(ticket["id"]))
                 .stdout.splitlines() if line.strip()]
     before = json.loads(_snapshot_file(ticket["id"]).read_text(encoding="utf-8"))
     after = _snapshot(repo)

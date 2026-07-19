@@ -50,7 +50,8 @@ class Legality(unittest.TestCase):
         # + blocked handling (2) + escalated handling (2) - see design doc section 3 -
         # + sandbox_failed (queued -> blocked: prepare crashed, don't wedge the queue).
         # Recovery adds blocked -> verifying and an exhausted merge-conflict route.
-        self.assertEqual(len(TRANSITIONS), 29)
+        # dependency_abandoned adds draft/ready -> escalated (dead-dependency sweep).
+        self.assertEqual(len(TRANSITIONS), 31)
 
     def test_sandbox_failure_escapes_queued(self):
         res = apply(State.QUEUED, Trigger.SANDBOX_FAILED, Actor.SYSTEM, ALL_CLEAR)
@@ -171,6 +172,17 @@ class EscalationLoop(unittest.TestCase):
         result = apply(State.ESCALATED, Trigger.HUMAN_ABANDONED, Actor.HUMAN, ALL_CLEAR)
         self.assertEqual(result.new_state, State.ABANDONED)
         self.assertEqual(legal_triggers(State.ABANDONED), ())
+
+    def test_dead_dependency_escalates_the_dependent(self):
+        # An abandoned dependency can never reach 'done'; its draft/ready dependents
+        # go to the human gate instead of waiting at the dispatch gate forever.
+        for state in (State.DRAFT, State.READY):
+            result = apply(state, Trigger.DEPENDENCY_ABANDONED, Actor.SYSTEM, ALL_CLEAR)
+            self.assertEqual(result.new_state, State.ESCALATED)
+
+    def test_only_the_system_may_declare_a_dependency_dead(self):
+        with self.assertRaises(ActorNotAllowed):
+            apply(State.READY, Trigger.DEPENDENCY_ABANDONED, Actor.AGENT, ALL_CLEAR)
 
 
 if __name__ == "__main__":

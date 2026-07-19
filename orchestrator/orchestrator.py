@@ -204,6 +204,18 @@ def run_postmortem(cur, t: dict) -> None:
                               "rules": [r["id"] for r in learned["lint_rules"]]})))
 
 
+def dead_dependencies(cur, t: dict) -> list[str]:
+    """Dependencies that can never complete. The dispatchable view waits for every
+    blocked_by ticket to reach 'done'; an abandoned dependency never will, so its
+    dependents would sit at the dispatch gate forever with no signal to anyone."""
+    deps = [d for d in ((t.get("links") or {}).get("blocked_by") or []) if d]
+    if not deps:
+        return []
+    cur.execute("select id from tickets where id = any(%s) and state = 'abandoned'",
+                (deps,))
+    return sorted(r["id"] for r in cur.fetchall())
+
+
 def inflight_footprints(cur, exclude_id: str) -> list[tuple[str, set[str]]]:
     """Every active ticket's predicted file footprint — the dispatcher's view of
     what the fleet is currently touching. Read within the tick's transaction, so
@@ -278,6 +290,18 @@ def advance(cur, t: dict) -> int:
     execution = t["execution"]
     attempt = execution.get("attempt", 1)
     max_attempts = t["budget"].get("attempts", 3)
+
+    # Before the dispatch gate, check the ticket can still get through it at all:
+    # a dependency abandoned by a human will never be 'done', so waiting is forever.
+    # Only a human may decide what happens next — escalate to the human gate.
+    if state in ("draft", "ready"):
+        dead = dead_dependencies(cur, t)
+        if dead:
+            transition(cur, tid, "dependency_abandoned", "system:dependency-sweep",
+                       {"note": "dependency " + ", ".join(dead) + " was abandoned and "
+                                "can never complete. Save & re-queue drops the dead "
+                                "link(s); or abandon this ticket too."})
+            return 1
 
     if state == "draft":
         problems = rails.spec_lint(t) + rails.check_learned_rules(t, load_lint_rules(cur))
@@ -472,12 +496,14 @@ def advance(cur, t: dict) -> int:
             # markers on the next attempt (design's rebase_conflict)
             payload: dict = {}
             if BACKEND.live:
+                base = _sandbox.integration_branch(_sandbox.repo_for(t))
                 try:
                     conflicted = _sandbox.reconcile(tid, _sandbox.repo_for(t))
                 except Exception as rec_err:  # noqa: BLE001
                     conflicted, e = [], RuntimeError(f"{e}; reconcile also failed: {rec_err}")
-                note = ("Main moved while you worked (another ticket merged first). "
-                        "The harness has already run `git merge main` in your worktree; "
+                note = (f"The integration branch ({base}) moved while you worked "
+                        "(another ticket merged first). The harness has already run "
+                        f"`git merge {base}` in your worktree; "
                         + (f"CONFLICT MARKERS are now in: {', '.join(conflicted)}. Edit those "
                            "files to resolve every marker so BOTH features keep working, "
                            "then make the test suite pass."
@@ -502,10 +528,12 @@ def advance(cur, t: dict) -> int:
             failures = "\n".join(merge_result.get("failures") or [])[-3000:]
             if merge_result.get("integration_prepared"):
                 conflicts = merge_result.get("integration_conflicts") or []
+                base = _sandbox.integration_branch(_sandbox.repo_for(t))
                 integration_note = (
-                    "\n\nThe harness merged current main into this ticket's sandbox. "
-                    "Reproduce and repair the failure in that combined tree; preserve "
-                    "both this ticket and already-merged sibling features."
+                    f"\n\nThe harness merged the current integration branch ({base}) "
+                    "into this ticket's sandbox. Reproduce and repair the failure in "
+                    "that combined tree; preserve both this ticket and already-merged "
+                    "sibling features."
                 )
                 if conflicts:
                     integration_note += (

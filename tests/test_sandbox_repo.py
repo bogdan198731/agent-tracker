@@ -81,6 +81,63 @@ class RepoSelection(unittest.TestCase):
             setup.assert_not_called()
 
 
+def _make_repo(parent: Path, branch: str) -> Path:
+    repo = parent / "proj"
+    repo.mkdir()
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    for args in (["init", "-q"], ["checkout", "-q", "-b", branch],
+                 ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                 ["add", "-A"], ["commit", "-q", "-m", "init"]):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    return repo
+
+
+class IntegrationBranch(unittest.TestCase):
+    """The integration branch is whatever the target repo has checked out — never a
+    hardcoded 'main'. Plain `git init` still creates 'master' on most machines, and
+    user repos may use anything; a hardcoded name silently produced an empty
+    reviewer diff and a broken reconcile on every such repo."""
+
+    def test_resolves_the_checked_out_branch(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = _make_repo(Path(d), "trunk")
+            self.assertEqual(sandbox.integration_branch(repo), "trunk")
+
+    def test_falls_back_to_main_outside_a_repo(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(sandbox.integration_branch(Path(d)), "main")
+
+    def test_ticket_flow_on_a_master_repo(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = _make_repo(Path(d), "master")
+            ticket = {"id": "TEST-BRANCH-1", "spec": {"repo": str(repo)}}
+            try:
+                wt = sandbox.create(ticket["id"], repo)
+                (wt / "feature.txt").write_text("new\n", encoding="utf-8")
+                self.assertTrue(sandbox.stage_and_commit(ticket["id"], 1))
+                self.assertIn("feature.txt", sandbox.diff(ticket["id"], repo))
+                self.assertEqual(sandbox.changed_files(ticket), ["feature.txt"])
+                self.assertTrue(sandbox.merge(ticket["id"], "branch test", repo))
+                self.assertTrue((repo / "feature.txt").exists())
+            finally:
+                sandbox.remove(ticket["id"], repo)
+
+    def test_reconcile_merges_the_repo_branch_into_the_worktree(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = _make_repo(Path(d), "trunk")
+            ticket_id = "TEST-BRANCH-2"
+            try:
+                wt = sandbox.create(ticket_id, repo)
+                (repo / "sibling.txt").write_text("merged first\n", encoding="utf-8")
+                for args in (["add", "-A"], ["commit", "-q", "-m", "sibling"]):
+                    subprocess.run(["git", *args], cwd=repo, check=True,
+                                   capture_output=True)
+                self.assertEqual(sandbox.reconcile(ticket_id, repo), [])
+                self.assertTrue((wt / "sibling.txt").exists())
+            finally:
+                sandbox.remove(ticket_id, repo)
+
+
 class StaleDebris(unittest.TestCase):
     def test_create_heals_an_interrupted_runs_leftovers(self):
         """The wedge that stranded EPIC-1-3: a crashed run leaves the worktree DIR
