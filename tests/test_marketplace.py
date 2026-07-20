@@ -1,7 +1,9 @@
 """Unit tests for marketplace dispatch (design doc 8.1)."""
 
+import json
 import unittest
 
+from orchestrator import orchestrator as orch
 from orchestrator.marketplace import (
     Bid, SimAgent, award, expected_cost, update_reputation,
 )
@@ -44,6 +46,52 @@ class Reputation(unittest.TestCase):
     def test_expected_cost_recovers_real_cost(self):
         # A bid of 0.06 from an agent with rep 3.33 predicts ~the real 0.20.
         self.assertAlmostEqual(expected_cost(Bid("g", 0.06, 0.3, "p"), 3.33), 0.20, places=2)
+
+
+class _RepCur:
+    """Fake cursor for update_agent_reputation: canned spend + reputation rows."""
+
+    def __init__(self, spent, rep):
+        self.spent, self.rep = spent, rep
+        self.spend_query = None
+        self.updates = []
+        self._result = None
+
+    def execute(self, sql, params=None):
+        s = " ".join(sql.split())
+        if "from spend_ledger" in s:
+            self.spend_query = s
+            self._result = {"spent": self.spent}
+        elif s.startswith("select reputation"):
+            self._result = {"reputation": self.rep}
+        elif s.startswith("update agents"):
+            self.updates.append(params)
+
+    def fetchone(self):
+        return self._result
+
+
+class ReputationWindow(unittest.TestCase):
+    """The winner's actual/bid ratio must use record_spend()'s enforcement window:
+    a human-resolved requeue runs a fresh auction, so the new winner must not be
+    branded with spend from a previous run it did not perform."""
+
+    def test_reputation_learns_from_the_current_run_window_only(self):
+        cur = _RepCur(spent=2.0, rep={"rep": 1.0})
+        t = {"id": "M-1", "execution": {"assignee": "b1", "bid_est": 1.0}}
+        orch.update_agent_reputation(cur, t)
+        # the spend query is windowed to work since the latest human requeue
+        self.assertIn("human_resolved", cur.spend_query)
+        self.assertIn("recorded_at", cur.spend_query)
+        # ...and the update applies the standard actual/bid learning rule
+        new_rep = json.loads(cur.updates[0][0])["rep"]
+        self.assertEqual(new_rep, update_reputation(1.0, 1.0, 2.0))
+
+    def test_no_bid_no_update(self):
+        cur = _RepCur(spent=2.0, rep={"rep": 1.0})
+        orch.update_agent_reputation(cur, {"id": "M-1", "execution": {"assignee": "b1"}})
+        self.assertIsNone(cur.spend_query)
+        self.assertEqual(cur.updates, [])
 
 
 class Learning(unittest.TestCase):

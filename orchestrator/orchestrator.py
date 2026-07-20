@@ -166,8 +166,20 @@ def update_agent_reputation(cur, t: dict) -> None:
     agent_id, bid = ex.get("assignee"), ex.get("bid_est")
     if not agent_id or bid is None:
         return
-    cur.execute("select coalesce(sum(usd), 0) as spent from spend_ledger where ticket_id = %s",
-                (t["id"],))
+    # Mirror record_spend()'s enforcement window: a human-resolved requeue is a new
+    # authorized run with a fresh auction, so the current winner's actual/bid ratio
+    # must not absorb spend from a previous run (possibly a previous winner's).
+    cur.execute(
+        """select coalesce(sum(usd), 0) as spent
+           from spend_ledger
+           where ticket_id = %s
+             and recorded_at >= coalesce(
+               (select max(created_at) from events
+                where ticket_id = %s
+                  and kind = 'ticket.state_changed'
+                  and payload ->> 'trigger' = 'human_resolved'),
+               '-infinity'::timestamptz)""",
+        (t["id"], t["id"]))
     actual = float(cur.fetchone()["spent"])
     cur.execute("select reputation from agents where id = %s for update", (agent_id,))
     row = cur.fetchone()
