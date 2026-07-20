@@ -180,10 +180,14 @@ TRANSITIONS: tuple[Transition, ...] = (
         requires=("post_merge_checks_green",),
         side_effects=("spawn postmortem agent", "unblock dependent tickets"),
     ),
+    # Transient provider failures (timeout, 429/5xx) retry on their own counter —
+    # budget.attempts is reserved for work that was built and judged by CI/review.
+    # The `attempts_left` guard here asserts infra-retry capacity, not attempts.
     Transition(
         State.IN_PROGRESS, State.IN_PROGRESS, Trigger.WORKER_FAILED_RETRY, Actor.SYSTEM,
         requires=("attempts_left",),
-        side_effects=("increment attempt", "append transient worker error"),
+        side_effects=("increment transient-retry counter (not the work attempt)",
+                      "append transient worker error"),
     ),
     Transition(
         State.IN_PROGRESS, State.BLOCKED, Trigger.WORKER_FAILED_EXHAUSTED, Actor.SYSTEM,

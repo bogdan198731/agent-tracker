@@ -269,7 +269,12 @@ generated/ignored directories do not count as repairs. Workers may reproduce onl
 shell-inert deterministic check commands already authorized by ticket acceptance; setup
 and all final verification remain harness-owned. The default limit is three repair/verify cycles so chained tooling failures can
 be fixed while remaining bounded. Set `AGENT_TRACKER_RECOVERY_CYCLES=0` to disable it
-or choose another bounded value. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;
+or choose another bounded value. Transient provider failures (timeouts, 429/5xx,
+connection resets) retry on their own separate cap (`AGENT_TRACKER_INFRA_RETRIES`,
+default 3, reset per completed build) and never consume `budget.attempts` — attempts
+are reserved for work that was actually built and judged by CI/review, so a flaky
+network cannot escalate a healthy ticket. Spend is still metered during those retries,
+so the ticket budget bounds the loop either way. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;
 when unset, recovery uses the ticket's assigned model. Recovery transcripts appear beside
 builder and reviewer transcripts, and their usage is recorded with spend role `recovery`.
 New tickets default to an 8M-token/90-minute envelope so all three bounded cycles and

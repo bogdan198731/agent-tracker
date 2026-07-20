@@ -39,6 +39,11 @@ BACKEND = backends.select(LIVE)
 # tickets build concurrently instead of one at a time.
 POOL = pool.select(LIVE, dispatcher.WIP_LIMIT)
 MAX_RECOVERY_CYCLES = max(0, int(os.environ.get("AGENT_TRACKER_RECOVERY_CYCLES", "3")))
+# Transient provider failures (timeouts, 429/5xx, connection resets) retry on this
+# cap, separate from budget.attempts: an attempt is work that was built and judged
+# by CI/review, not a network blip. Spend is still metered, so the ticket budget
+# bounds the retry loop even when a provider flaps.
+MAX_INFRA_RETRIES = max(0, int(os.environ.get("AGENT_TRACKER_INFRA_RETRIES", "3")))
 
 WAITING_ON_OTHERS = ["done", "abandoned", "escalated"]
 _HELD_NOTICES: set[tuple[str, str]] = set()
@@ -347,6 +352,7 @@ def advance(cur, t: dict) -> int:
         transition(cur, tid, "worker_spawned", "system:orchestrator",
                    {"execution": {"attempt": attempt, "feedback": feedback,
                                   "resume_sandbox": False, "recovery_cycles": 0,
+                                  "infra_retries": 0,
                                   "recovery_issue": None, "recovery_notes": None}})
 
     elif state == "in_progress":
@@ -365,18 +371,27 @@ def advance(cur, t: dict) -> int:
                                {"note": f"Codex failed after exhausting budget: {result}"})
                     return 1
             if codex_live.retryable(result):
-                if attempt < max_attempts:
+                # An infra blip must not consume budget.attempts — those are for
+                # work that reached CI/review. Transient failures retry on their
+                # own small cap; the spend recorded above still meters the loop.
+                infra_retries = int(execution.get("infra_retries") or 0)
+                if infra_retries < MAX_INFRA_RETRIES:
                     transition(cur, tid, "worker_failed_retry", "system:orchestrator",
                                {"execution": {
-                                   "attempt": attempt + 1,
+                                   "infra_retries": infra_retries + 1,
                                    "feedback": _with_feedback(
-                                       execution, f"Codex transient failure: {result}"),
-                               }, "note": f"transient Codex failure; retrying: {result}"})
+                                       execution, f"Transient provider failure: {result}"),
+                               }, "note": (f"transient failure {infra_retries + 1}/"
+                                           f"{MAX_INFRA_RETRIES}; retrying without "
+                                           f"consuming an attempt: {result}")})
                 else:
                     transition(cur, tid, "worker_failed_exhausted", "system:orchestrator",
                                {"execution": {"recovery_issue":
-                                              f"Builder failed after {attempt} attempts: {result}"},
-                                "note": f"Codex failed after {attempt} attempts: {result}"})
+                                              f"Builder hit {infra_retries + 1} consecutive "
+                                              f"transient provider failures on attempt "
+                                              f"{attempt}: {result}"},
+                                "note": (f"transient provider failures exhausted on "
+                                         f"attempt {attempt}: {result}")})
                 return 1
             transition(cur, tid, "needs_human", f"agent:{execution.get('assignee', 'builder')}",
                        {"execution": {"resume_sandbox": True,
@@ -398,6 +413,9 @@ def advance(cur, t: dict) -> int:
                            "actual_files": result.get("changed_files", []),
                            "no_change": not result["diff_nonempty"],
                            "last_run": run_meta,
+                           # a completed build proves the provider works again —
+                           # the next attempt gets a fresh transient-retry budget
+                           "infra_retries": 0,
                        }
             failover = result.get("provider_failover")
             if failover:
