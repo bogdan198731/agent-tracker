@@ -7,6 +7,7 @@ effects the caller must perform.
 
 Kept in sync with the `allowed_transitions` seed in schema.sql — the database
 enforces legality a second time, so a bug here cannot corrupt the board.
+tests/test_schema_sync.py enforces that sync; edit both files together.
 """
 
 from __future__ import annotations

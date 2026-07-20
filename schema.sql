@@ -1,6 +1,7 @@
 -- Agent-run issue tracker — Postgres schema (v1)
 -- Companion to ../agent-jira-design.md (section 6.1) and
--- orchestrator/state_machine.py (which mirrors allowed_transitions below).
+-- orchestrator/state_machine.py (which mirrors allowed_transitions below;
+-- tests/test_schema_sync.py enforces the mirror — edit both together).
 --
 -- Design invariants enforced HERE, not in prompts:
 --   * state and the execution zone change only via transition_ticket() /

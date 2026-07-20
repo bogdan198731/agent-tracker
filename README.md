@@ -132,7 +132,7 @@ the default, non-marketplace mode.)
 | `launch.bat` / `launch.ps1` | One-click launcher: Docker Desktop up if needed → Postgres → deps → migrations → UI server → browser. |
 | `ui/server.py` / `ui/index.html` | Real-time web dashboard (stdlib `http.server` + psycopg): a live projection of the board and event stream, with a New task form, a Plan-an-epic form (planner agent), an Agents admin panel (register/remove builders, marketplace toggle), a Cost analytics panel (role split, $/shipped per agent, spendiest tickets), and controls to seed/run/reset a sim and resolve escalations (edit-and-requeue or abandon via the human gate in the detail modal). |
 | `demo.py` | Zero-dependency in-memory walkthrough of all three lifecycle scenarios. |
-| `tests/` | Comprehensive unit coverage for the state machine, planner, run guard, dispatcher, postmortem, replay, context, marketplace, runners, calibration, Codex lane, pool, and sandbox. |
+| `tests/` | Comprehensive unit coverage for the state machine, planner, run guard, dispatcher, postmortem, replay, context, marketplace, runners, calibration, Codex lane, pool, and sandbox — plus a sync test that pins the `allowed_transitions` seed in schema.sql (and migrate.py's additions) to `state_machine.TRANSITIONS`, so the two legality tables cannot drift. |
 
 ## Quickstart (no infrastructure needed)
 
