@@ -324,9 +324,15 @@ def advance(cur, t: dict) -> int:
         problems = rails.spec_lint(t) + rails.check_learned_rules(t, load_lint_rules(cur))
         if problems:
             key = (tid, tuple(problems))
-            if key not in _LINT_NOTICES:          # print each distinct failure once
+            if key not in _LINT_NOTICES:          # log each distinct failure once
                 _LINT_NOTICES.add(key)
                 print(f"  [{tid}] spec lint FAILED: {problems} (stays in draft)")
+                # The event log is the API: "why is this ticket stuck in draft"
+                # must be answerable from the board, not from a terminal scrollback.
+                cur.execute(
+                    """insert into events (ticket_id, kind, payload, actor)
+                       values (%s, 'ticket.lint_failed', %s::jsonb, 'system:spec-lint')""",
+                    (tid, json.dumps({"problems": problems})))
             return 0
         transition(cur, tid, "spec_lint_passed", "system:spec-lint")
 
@@ -337,9 +343,15 @@ def advance(cur, t: dict) -> int:
         ok, why = dispatcher.may_dispatch(
             dispatcher.footprint(t), inflight_footprints(cur, tid), dispatcher.WIP_LIMIT)
         if not ok:
-            if (tid, why) not in _HELD_NOTICES:      # print each hold reason once
+            if (tid, why) not in _HELD_NOTICES:      # log each hold reason once
                 _HELD_NOTICES.add((tid, why))
                 print(f"  [{tid}] held by dispatcher: {why}")
+                # Same auditability rule as lint: a hold ("conflicts with TCK-7 on
+                # app.py", "WIP full") is a dispatch decision — event-log it.
+                cur.execute(
+                    """insert into events (ticket_id, kind, payload, actor)
+                       values (%s, 'ticket.dispatch_held', %s::jsonb, 'system:dispatcher')""",
+                    (tid, json.dumps({"reason": why})))
             return 0
         routing = pinned_routing(cur, t) or (
             run_auction(cur, t) if MARKET else BACKEND.dispatch_routing(t))

@@ -32,7 +32,10 @@ so waiting would be forever), and re-queueing such a dependent drops its dead li
 logged as `ticket.dependency_dropped`. Every edit lands in the event log
 (`ticket.spec_edited`), and the same rule is enforced twice — the API refuses edits
 outside `draft`/`escalated`, and a DB trigger freezes spec/acceptance in every other
-state, so the UI can't drift from the invariant. The event feed,
+state, so the UI can't drift from the invariant. A stuck ticket says why in the same
+feed: failed spec lint lands as `ticket.lint_failed` and a dispatcher hold (file
+conflict or WIP limit) as `ticket.dispatch_held`, each logged once per distinct
+reason. The event feed,
 spend meter, and builder-reputation bars update as it runs. The dashboard is a pure
 projection of the same tables the orchestrator writes — exactly what the design means by
 "the board is the events." Live runs (real Claude workers) started from the CLI show up
