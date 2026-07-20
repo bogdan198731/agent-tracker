@@ -703,9 +703,12 @@ def update_ticket(conn, data: dict) -> dict:
 
 
 def abandon(conn, ticket_id: str) -> None:
-    """Human closes an escalated ticket for good (the state machine's other exit)."""
-    with conn.cursor() as cur:
+    """Human closes an escalated ticket for good (the state machine's other exit).
+    The abandon side effect runs right away: the sandbox is archived (branch head
+    tagged, worktree removed) instead of waiting for the next orchestrator run."""
+    with conn.cursor(row_factory=dict_row) as cur:
         cur.execute("select transition_ticket(%s,'human_abandoned','human:ui')", (ticket_id,))
+        orch.sweep_abandoned(cur)
     conn.commit()
 
 

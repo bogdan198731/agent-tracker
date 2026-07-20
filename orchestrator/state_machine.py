@@ -257,7 +257,9 @@ TRANSITIONS: tuple[Transition, ...] = (
     ),
     Transition(
         State.ESCALATED, State.ABANDONED, Trigger.HUMAN_ABANDONED, Actor.HUMAN,
-        side_effects=("archive branch", "mine partial learnings anyway"),
+        # performed by sweep_abandoned(): commit leftovers, tag archive/<id>,
+        # remove worktree + branch, log sandbox.archived
+        side_effects=("archive sandbox", "mine partial learnings anyway"),
     ),
 )
 

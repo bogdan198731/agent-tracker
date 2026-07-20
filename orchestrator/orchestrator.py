@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover
     raise SystemExit('the DB-backed orchestrator needs: pip install "psycopg[binary]"')
 
 from . import (backends, cancellation, context, dispatcher, marketplace, pool,
-               postmortem, rails, runners)
+               postmortem, rails, runners, sandbox)
 
 DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
 LIVE = os.environ.get("AGENT_TRACKER_LIVE") == "1"
@@ -312,6 +312,32 @@ def transition(cur, ticket_id: str, trigger: str, actor: str, payload: dict | No
     return new_state
 
 
+def sweep_abandoned(cur) -> int:
+    """Perform the abandon side effect exactly once per abandoned ticket:
+    archive its sandbox (tag the branch head, remove worktree + branch) and log
+    it. The sandbox.archived event is the idempotency marker — execution is
+    frozen in terminal states, so the outbox carries the fact instead. Also
+    self-heals sandboxes leaked by abandons that predate this sweep."""
+    cur.execute("""select t.id, t.spec from tickets t
+                   where t.state = 'abandoned' and not exists
+                     (select 1 from events e
+                      where e.ticket_id = t.id and e.kind = 'sandbox.archived')""")
+    swept = 0
+    for t in [dict(r) for r in cur.fetchall()]:
+        try:
+            tag = sandbox.archive(t)
+        except Exception as e:  # noqa: BLE001 — a stuck archive must not wedge the loop
+            print(f"  [{t['id']}] sandbox archive failed: {e}")
+            continue
+        cur.execute("""insert into events (ticket_id, kind, payload, actor)
+                       values (%s, 'sandbox.archived', %s::jsonb, 'system:janitor')""",
+                    (t["id"], json.dumps({"tag": tag})))
+        if tag:
+            print(f"  [{t['id']}] sandbox archived as {tag}")
+        swept += 1
+    return swept
+
+
 def tick(conn) -> int:
     """One sweep of the board. Returns how many transitions were performed."""
     moves = 0
@@ -327,6 +353,7 @@ def tick(conn) -> int:
         )
         for t in cur.fetchall():
             moves += advance(cur, t)
+        moves += sweep_abandoned(cur)   # abandon side effects; not idle if it worked
         conn.commit()
     return moves
 

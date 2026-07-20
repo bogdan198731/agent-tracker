@@ -25,7 +25,11 @@ serializes two tickets while a third runs in parallel, and an under-budgeted tic
 lands in the human queue with a one-click **resolve as human** button. Clicking the
 escalated ticket opens the **human gate**: edit the goal, files, difficulty, budget cap
 and attempts right in the detail modal, then **Save & re-queue** (the fleet takes another
-run at the fixed spec) or **Abandon** it for good. Abandoning is never a silent wedge
+run at the fixed spec) or **Abandon** it for good. An abandoned ticket's sandbox is
+archived, not leaked: leftover edits are committed, the branch head survives as an
+`archive/<ticket-id>` tag in the target repo, the worktree and `tickets/*` branch are
+removed, and a `sandbox.archived` event records it (the sweep is idempotent and also
+cleans sandboxes leaked by older abandons). Abandoning is never a silent wedge
 for the rest of the board: any ticket that depends on the abandoned one is escalated to
 the same human queue on the next sweep (an abandoned dependency can never become `done`,
 so waiting would be forever), and re-queueing such a dependent drops its dead links —

@@ -282,6 +282,36 @@ def remove(ticket_id: str, repo: Path = TOYREPO) -> None:
     _git(["branch", "-D", branch_name(ticket_id)], repo)  # merged; keep the repo tidy
 
 
+def archive(ticket: dict) -> str | None:
+    """Preserve an abandoned ticket's work, then remove its sandbox.
+
+    Any uncommitted edits left in the frozen worktree are committed, the branch
+    head is tagged archive/<ticket-id> (so the commits survive branch deletion
+    and GC), and the worktree + branch are removed. Returns the tag name, or
+    None when there was nothing to preserve. Plain (non-git) folders are never
+    touched — there the work lives in the user's folder itself."""
+    repo = repo_for(ticket)
+    if not is_git_repo(repo):
+        return None
+    tid = ticket["id"]
+    wt, br = worktree_path(tid), branch_name(tid)
+    if wt.is_dir() and (wt / ".git").exists():
+        _git(["add", "-A", "--", *NO_CRUFT], wt)
+        if _git(["diff", "--cached", "--quiet"], wt).returncode != 0:
+            _git(["-c", "user.name=agent-tracker", "-c", "user.email=tracker@local",
+                  "commit", "-m", f"{tid} archived with uncommitted work"], wt)
+    head = _git(["rev-parse", "--verify", br], repo)
+    if head.returncode != 0:              # no branch (sim ticket, or already gone)
+        remove(tid, repo)                 # still drop any stray worktree metadata
+        return None
+    tag = f"archive/{tid.lower()}"
+    # -f: ticket ids restart after a UI reset, so a namesake from a previous
+    # board may have left a stale archive tag in the target repo.
+    _git(["tag", "-f", tag, head.stdout.strip()], repo)
+    remove(tid, repo)
+    return tag
+
+
 # --- plain-folder mode (non-git target: edit in place, snapshot for the diff) --------
 
 _TEXT_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".md", ".txt",
