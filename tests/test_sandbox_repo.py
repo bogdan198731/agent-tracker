@@ -138,6 +138,41 @@ class IntegrationBranch(unittest.TestCase):
                 sandbox.remove(ticket_id, repo)
 
 
+class Fingerprint(unittest.TestCase):
+    """The workspace fingerprint must see edits inside untracked files (status
+    lists only their names; diff HEAD excludes them entirely) — but regenerated
+    bytecode must never read as a repair."""
+
+    def test_untracked_content_edits_change_the_fingerprint(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = _make_repo(Path(d), "main")
+            ticket = {"id": "TEST-FP-1", "spec": {"repo": str(repo)}}
+            try:
+                wt = sandbox.create(ticket["id"], repo)
+                (wt / "notes.txt").write_text("draft v1\n", encoding="utf-8")
+                first = sandbox.working_tree_fingerprint(ticket)
+                (wt / "notes.txt").write_text("repaired v2\n", encoding="utf-8")
+                self.assertNotEqual(first, sandbox.working_tree_fingerprint(ticket))
+            finally:
+                sandbox.remove(ticket["id"], repo)
+
+    def test_regenerated_bytecode_never_reads_as_a_repair(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = _make_repo(Path(d), "main")
+            ticket = {"id": "TEST-FP-2", "spec": {"repo": str(repo)}}
+            try:
+                wt = sandbox.create(ticket["id"], repo)
+                first = sandbox.working_tree_fingerprint(ticket)
+                pyc = wt / "pkg" / "__pycache__" / "mod.cpython-312.pyc"
+                pyc.parent.mkdir(parents=True)
+                pyc.write_bytes(b"bytecode-v1")
+                self.assertEqual(first, sandbox.working_tree_fingerprint(ticket))
+                pyc.write_bytes(b"bytecode-v2")   # tests re-ran during recovery
+                self.assertEqual(first, sandbox.working_tree_fingerprint(ticket))
+            finally:
+                sandbox.remove(ticket["id"], repo)
+
+
 class StaleDebris(unittest.TestCase):
     def test_create_heals_an_interrupted_runs_leftovers(self):
         """The wedge that stranded EPIC-1-3: a crashed run leaves the worktree DIR

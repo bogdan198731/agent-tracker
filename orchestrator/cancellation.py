@@ -36,8 +36,8 @@ def kill_tree(proc: subprocess.Popen) -> None:
         import signal
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError):
+            proc.kill()   # not a group leader (spawned without start_new_session)
 
 
 def register(ticket_id: str | None, proc: subprocess.Popen) -> None:

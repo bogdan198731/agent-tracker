@@ -109,7 +109,7 @@ the default, non-marketplace mode.)
 |---|---|
 | `schema.sql` | The real artifact: Postgres DDL. Tickets with contract/runtime zones, transition legality as data, `transition_ticket()` as the only door for state changes (transactional outbox included), `record_spend()` budget metering, `dispatchable` / `board` / `human_queue` views. |
 | `orchestrator/state_machine.py` | The transition table as pure Python, with guards, actor kinds, and side effects. Mirrors `allowed_transitions` in schema.sql; the DB re-checks legality, so a bug here can't corrupt the board. |
-| `orchestrator/orchestrator.py` | The v1 poll loop against Postgres. Sweeps the board each tick and advances any ticket whose next step is system/CI/sim-agent owned. |
+| `orchestrator/orchestrator.py` | The v1 poll loop against Postgres. Sweeps the board each tick and advances any ticket whose next step is system/CI/sim-agent owned. Exits once the board is quiescent; pass `--watch` (or set `AGENT_TRACKER_WATCH=1`) to keep sweeping as a daemon so tickets created later are picked up without a restart. |
 | `orchestrator/rails.py` | Deterministic rails: spec lint + simulated CI gate. |
 | `orchestrator/workers.py` | Simulated builder/reviewer, model routing by risk, and `spawn_real_builder()` — the stub showing exactly where the Claude Agent SDK call goes. |
 | `orchestrator/seed.py` | Three demo tickets (happy path / retry loops / budget-blowup escalation). |
@@ -134,6 +134,7 @@ the default, non-marketplace mode.)
 | `toyrepo/` | The repo live mode works on: tiny calc library with unimplemented functions and failing tests that tickets exist to make pass. |
 | `runs/` | Transcripts per ticket/attempt/role, written by live mode. |
 | `launch.bat` / `launch.ps1` | One-click launcher: Docker Desktop up if needed → Postgres → deps → migrations → UI server → browser. |
+| `.github/workflows/tests.yml` | CI: the full unit suite on every push (Windows runner — the primary deployment; no database needed, the schema is pinned by `tests/test_schema_sync.py`). |
 | `ui/server.py` / `ui/index.html` | Real-time web dashboard (stdlib `http.server` + psycopg): a live projection of the board and event stream. Loopback-only, and cross-site browser requests are refused (a hostile page in your browser cannot POST `/api/build` — which spends real money — nor read the board via DNS rebinding; non-browser clients like curl are unaffected). Ships with a New task form, a Plan-an-epic form (planner agent), an Agents admin panel (register/remove builders, marketplace toggle), a Cost analytics panel (role split, $/shipped per agent, spendiest tickets), and controls to seed/run/reset a sim and resolve escalations (edit-and-requeue or abandon via the human gate in the detail modal). |
 | `demo.py` | Zero-dependency in-memory walkthrough of all three lifecycle scenarios. |
 | `tests/` | Comprehensive unit coverage for the state machine, planner, run guard, dispatcher, postmortem, replay, context, marketplace, runners, calibration, Codex lane, pool, and sandbox — plus a sync test that pins the `allowed_transitions` seed in schema.sql (and migrate.py's additions) to `state_machine.TRANSITIONS`, so the two legality tables cannot drift. |
@@ -302,7 +303,9 @@ their independent reviews can finish. A human-authorized requeue starts a fresh 
 enforcement window while the lifetime spend ledger remains intact for analytics.
 When a planner, builder, reviewer, or recovery provider reports a usage, quota, rate,
 overload, or capacity limit, the router automatically tries active Agents-panel entries on other
-quota boundaries. Claude and Codex are distinct providers; OpenAI-compatible agents are
+quota boundaries. Detection is typed where possible — an HTTP 402/429/503/529 decides by
+status code alone (so a 500 whose body mentions "rate limit" never triggers failover), with
+quota/limit phrases as the fallback for CLI lanes whose diagnostics arrive as text. Claude and Codex are distinct providers; OpenAI-compatible agents are
 separated by endpoint host, so a local Ollama server can take over from OpenAI or
 OpenRouter. Candidates are ordered by calibrated expected cost. A successful switch is
 recorded as `provider.failover`, and for builders the selected agent becomes the ticket's

@@ -109,7 +109,11 @@ create table events (
   payload      jsonb not null default '{}'::jsonb,
   actor        text not null,                      -- 'ci:github-actions', 'agent:builder-7', ...
   created_at   timestamptz not null default now(),
-  published_at timestamptz                          -- set by the outbox relay
+  published_at timestamptz  -- RESERVED for an outbox relay to an external bus.
+                            -- v1 ships no relay: every consumer (UI, orchestrator,
+                            -- analytics) reads this table directly, so the column
+                            -- stays null. Kept so adding a relay later needs no
+                            -- migration; events_unpublished below is its queue.
 );
 
 create index events_unpublished on events (seq) where published_at is null;

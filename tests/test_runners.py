@@ -288,5 +288,50 @@ class OpenAIReviewer(unittest.TestCase):
         self.assertIn("verdict", rev["notes"].lower())
 
 
+class CapacityDetection(unittest.TestCase):
+    """Typed HTTP errors decide failover by status code; strings are only the
+    fallback for CLI lanes, and loose words in build output no longer count."""
+
+    @staticmethod
+    def _http_error(code, msg):
+        import urllib.error
+        return urllib.error.HTTPError("http://api.example/v1", code, msg, None, None)
+
+    def test_status_code_authorizes_failover(self):
+        for code in (402, 429, 503, 529):
+            self.assertTrue(runners.provider_capacity_failure(
+                self._http_error(code, "anything at all")), code)
+
+    def test_status_code_vetoes_failover_whatever_the_body_says(self):
+        # a 500 whose message mentions "rate limit" is a server bug, not capacity
+        self.assertFalse(runners.provider_capacity_failure(
+            self._http_error(500, "handler crashed computing rate limit stats")))
+
+    def test_chained_http_errors_are_recognized(self):
+        try:
+            try:
+                raise self._http_error(429, "Too Many Requests")
+            except Exception as inner:
+                raise RuntimeError("planner call failed") from inner
+        except RuntimeError as exc:
+            self.assertTrue(runners.provider_capacity_failure(exc))
+
+    def test_build_output_containing_capacity_is_not_a_quota_signal(self):
+        self.assertFalse(runners.provider_capacity_failure(
+            RuntimeError("test_capacity_planner failed: queue capacity exceeded")))
+
+    def test_quota_exceeded_message_is_recognized(self):
+        # OpenAI's actual insufficient-credit message never said "insufficient_quota"
+        self.assertTrue(runners.provider_capacity_failure(
+            RuntimeError("You exceeded your current quota, please check your plan")))
+
+    def test_cli_limit_phrases_still_work(self):
+        for message in ("You're out of extra usage; resets 6:30pm",
+                        "usage limit reached; resets 6:30pm",
+                        "API Error: 429 rate_limit_error", "Overloaded"):
+            self.assertTrue(runners.provider_capacity_failure(RuntimeError(message)),
+                            message)
+
+
 if __name__ == "__main__":
     unittest.main()

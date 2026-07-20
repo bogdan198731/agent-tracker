@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
@@ -66,14 +67,28 @@ def _resolve_key(agent_id: str | None) -> str | None:
     return OPENAI_KEY  # global fallback (AGENT_TRACKER_OPENAI_KEY / OPENAI_API_KEY)
 
 
+# HTTP statuses that mean "the provider cannot take this work right now":
+# 402 out of credit, 429 rate/quota limited, 503 overloaded, 529 overloaded.
+_CAPACITY_STATUS = {402, 429, 503, 529}
+
+
 def provider_capacity_failure(exc: BaseException) -> bool:
-    """Only provider availability/quota failures authorize cross-provider routing."""
+    """Only provider availability/quota failures authorize cross-provider routing.
+
+    A typed HTTP error decides by status code alone — authoritative in both
+    directions, so a 500 whose body happens to mention "rate limit" does not
+    trigger failover. Text matching is the fallback for the CLI lanes, whose
+    diagnostics arrive as strings; the markers are quota/limit phrases rather
+    than loose words a build's own failure output could contain."""
+    for err in (exc, exc.__cause__, exc.__context__):
+        if isinstance(err, urllib.error.HTTPError):
+            return err.code in _CAPACITY_STATUS
     text = str(exc).lower()
     return any(marker in text for marker in (
         "out of extra usage", "usage limit", "session limit", "rate limit",
         "rate_limit", "too many requests", "http error 429", "exit 429",
         "insufficient_quota", "resource_exhausted", "credit balance",
-        "overloaded", "capacity", "resets ",
+        "quota", "overloaded",
     ))
 
 

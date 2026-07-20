@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 
 try:
@@ -797,16 +798,32 @@ def advance(cur, t: dict) -> int:
     return 1
 
 
+def run(conn, watch: bool = False) -> None:
+    """Sweep the board until it is quiescent — or forever with watch=True, which
+    turns the one-shot batch runner into a daemon: tickets created while it
+    runs (from the UI, another terminal, or a planner) are picked up on the
+    next sweep instead of requiring a restart."""
+    idle_ticks = 0
+    while True:
+        moves = tick(conn)
+        busy = POOL.busy()                # builds may still be running off-thread
+        idle_ticks = idle_ticks + 1 if (moves == 0 and not busy) else 0
+        if not watch and idle_ticks >= 3:
+            return
+        time.sleep(0.2 if (moves or busy) else 1.0)
+
+
 def main() -> None:
+    watch = "--watch" in sys.argv[1:] or os.environ.get("AGENT_TRACKER_WATCH") == "1"
     with psycopg.connect(DSN) as conn:
         print(f"orchestrator connected: {DSN}")
         print(f"backend: {'LIVE (real Claude workers on toyrepo)' if LIVE else 'simulation'}")
-        idle_ticks = 0
-        while idle_ticks < 3:
-            moves = tick(conn)
-            busy = POOL.busy()            # builds may still be running off-thread
-            idle_ticks = idle_ticks + 1 if (moves == 0 and not busy) else 0
-            time.sleep(0.2 if (moves or busy) else 1.0)
+        if watch:
+            print("watch mode: sweeping until interrupted (Ctrl-C to stop)")
+        try:
+            run(conn, watch)
+        except KeyboardInterrupt:
+            print("\ninterrupted — state is in the DB; frozen sandboxes persist on disk")
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute("select * from board order by state")
             print("\nboard (quiescent — escalated tickets wait for a human):")
