@@ -19,6 +19,21 @@ from . import cancellation
 
 BUILDER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash(python -m unittest*)"
 REVIEWER_TOOLS = "Read,Glob,Grep"  # adversarial reviewer: look, don't touch
+# A step never gets less than this, even when the wall-clock budget is nearly
+# gone — a guaranteed-timeout call would only burn tokens for nothing. The
+# budget guard still fires right after, so the overshoot is bounded by a minute.
+MIN_STEP_SECONDS = 60
+
+
+def step_timeout(ticket: dict, default: int) -> int:
+    """A step's timeout fits the ticket's REMAINING wall-clock budget (attached
+    by the orchestrator at dispatch as execution.budget_remaining), instead of a
+    flat default that can overshoot the cap by a whole step. Shared by every
+    runner lane; tickets without the attachment keep the default."""
+    remaining = ((ticket.get("execution") or {}).get("budget_remaining") or {}).get("seconds")
+    if remaining is None:
+        return default
+    return max(MIN_STEP_SECONDS, min(default, int(remaining)))
 
 
 def _context_edit_rule(ticket: dict) -> str:
@@ -311,7 +326,7 @@ def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
     return run_claude(
         builder_prompt(ticket), cwd=worktree, allowed_tools=worker_tools(ticket),
         model=model or os.environ.get("AGENT_TRACKER_BUILDER_MODEL"),
-        ticket_id=ticket["id"],
+        timeout=step_timeout(ticket, 600), ticket_id=ticket["id"],
     )
 
 
@@ -320,7 +335,7 @@ def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = Non
     result = run_claude(
         reviewer_prompt(ticket, diff), cwd=worktree, allowed_tools=REVIEWER_TOOLS,
         model=model or os.environ.get("AGENT_TRACKER_REVIEWER_MODEL"),
-        max_turns=15, ticket_id=ticket["id"],
+        max_turns=15, timeout=step_timeout(ticket, 600), ticket_id=ticket["id"],
     )
     return {**result, "verdict": parse_verdict(result["text"]), "notes": result["text"]}
 
@@ -330,7 +345,7 @@ def run_recovery(ticket: dict, worktree: str, issue: str,
     result = run_claude(
         recovery_prompt(ticket, issue), cwd=worktree, allowed_tools=worker_tools(ticket),
         model=model or os.environ.get("AGENT_TRACKER_RECOVERY_MODEL"), max_turns=20,
-        ticket_id=ticket["id"],
+        timeout=step_timeout(ticket, 600), ticket_id=ticket["id"],
     )
     return {**result, "action": parse_recovery(result["text"]),
             "contract_valid": recovery_contract_valid(result["text"]),

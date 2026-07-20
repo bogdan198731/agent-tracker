@@ -218,12 +218,16 @@ def _codex_env() -> dict[str, str]:
     return env
 
 
+def default_timeout() -> int:
+    return int(os.environ.get("AGENT_TRACKER_CODEX_TIMEOUT", "900"))
+
+
 def run_codex(prompt: str, cwd: str, sandbox: str = "workspace-write",
               model: str | None = None, timeout: int | None = None,
               log: Path | None = None, ticket_id: str | None = None) -> dict:
     """Run Codex, stream JSONL to a ticket log, and fail closed on every CLI error."""
     exe = codex_exe()
-    timeout = timeout or int(os.environ.get("AGENT_TRACKER_CODEX_TIMEOUT", "900"))
+    timeout = timeout or default_timeout()
     fd, output_name = tempfile.mkstemp(prefix="codex_last_", suffix=".txt")
     os.close(fd)
     out = Path(output_name)
@@ -398,6 +402,7 @@ def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
                                          "builder-log")
     prompt = agents_live.builder_prompt(ticket) + _sandbox_verification_rule()
     return run_codex(prompt, worktree, sandbox="workspace-write", model=model,
+                     timeout=agents_live.step_timeout(ticket, default_timeout()),
                      log=log, ticket_id=ticket["id"])
 
 
@@ -406,7 +411,9 @@ def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = Non
     log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
                                          "reviewer-log")
     res = run_codex(agents_live.reviewer_prompt(ticket, diff), worktree,
-                    sandbox="read-only", model=model, log=log, ticket_id=ticket["id"])
+                    sandbox="read-only", model=model,
+                    timeout=agents_live.step_timeout(ticket, default_timeout()),
+                    log=log, ticket_id=ticket["id"])
     return {**res, "verdict": agents_live.parse_verdict(res["text"]), "notes": res["text"]}
 
 
@@ -417,6 +424,7 @@ def run_recovery(ticket: dict, worktree: str, issue: str,
                                          "recovery-log")
     prompt = agents_live.recovery_prompt(ticket, issue) + _sandbox_verification_rule()
     res = run_codex(prompt, worktree, sandbox="workspace-write", model=model,
+                    timeout=agents_live.step_timeout(ticket, default_timeout()),
                     log=log, ticket_id=ticket["id"])
     return {**res, "action": agents_live.parse_recovery(res["text"]),
             "contract_valid": agents_live.recovery_contract_valid(res["text"]),

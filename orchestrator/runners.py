@@ -204,7 +204,8 @@ def run_builder(ticket: dict, worktree: str) -> dict:
             agent_id=route.get("agent_id") or route.get("assignee"),
             base=ep.get("base"), price=ep.get("price"),
             log=_live_log(ticket, "builder"), acceptance=ticket.get("acceptance"),
-            ticket_id=ticket["id"])
+            ticket_id=ticket["id"],
+            budget=(routed.get("execution") or {}).get("budget_remaining"))
 
     return _capacity_failover(ticket, "builder", primary, invoke)
 
@@ -310,7 +311,8 @@ def run_reviewer(ticket: dict, worktree: str, diff: str) -> dict:
             log=_live_log(ticket, "reviewer"),
             acceptance=[item for item in ticket.get("acceptance", [])
                         if item.get("kind") != "setup"],
-            ticket_id=ticket["id"])
+            ticket_id=ticket["id"],
+            budget=(ticket.get("execution") or {}).get("budget_remaining"))
         return {**res, "verdict": agents_live.parse_verdict(res["text"]),
                 "notes": res["text"]}
 
@@ -339,7 +341,8 @@ def run_recovery(ticket: dict, worktree: str, issue: str) -> dict:
             agent_id=route.get("agent_id") or "recovery",
             base=ep.get("base"), price=ep.get("price"),
             log=_live_log(ticket, "recovery"), acceptance=ticket.get("acceptance"),
-            ticket_id=ticket["id"])
+            ticket_id=ticket["id"],
+            budget=(routed.get("execution") or {}).get("budget_remaining"))
         return {**res, "action": agents_live.parse_recovery(res["text"]),
                 "contract_valid": agents_live.recovery_contract_valid(res["text"]),
                 "notes": res["text"]}
@@ -455,7 +458,8 @@ def _openai_agent(prompt: str, worktree: str, model: str, read_only: bool, max_t
                   agent_id: str | None = None, base: str | None = None,
                   price: float | None = None, log: Path | None = None,
                   acceptance: list[dict] | None = None,
-                  ticket_id: str | None = None) -> dict:
+                  ticket_id: str | None = None,
+                  budget: dict | None = None) -> dict:
     base_url = base or OPENAI_BASE          # per-agent endpoint, else the global default
     key = _resolve_key(agent_id)
     wt = Path(worktree)
@@ -471,11 +475,26 @@ def _openai_agent(prompt: str, worktree: str, model: str, read_only: bool, max_t
         log.write_text(f"# live · {agent_id or 'agent'} · {model}\n", encoding="utf-8")
     tokens, text, turns = 0, "", 0
     started = time.monotonic()
+    # The loop respects the ticket's REMAINING budget (attached by the orchestrator
+    # at dispatch) at every turn boundary — the budget shapes execution instead of
+    # only auditing it afterwards. CLI lanes get the same via their timeouts.
+    limit_tokens = (budget or {}).get("tokens")
+    limit_seconds = (budget or {}).get("seconds")
+    deadline = (started + max(agents_live.MIN_STEP_SECONDS, int(limit_seconds))
+                if limit_seconds is not None else None)
     for turns in range(1, max_turns + 1):
         # No subprocess to kill in this lane — honor a human stop at the next
         # turn boundary instead (bounded by one model call + its tool runs).
         if cancellation.cancelled(ticket_id):
             raise cancellation.BuildCancelled(f"stopped by human after {turns - 1} turns")
+        if limit_tokens is not None and tokens >= limit_tokens:
+            text = text or "(stopped: the ticket's remaining token budget is exhausted)"
+            _append(log, f"\n## stopped before turn {turns}: token budget exhausted")
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            text = text or "(stopped: the ticket's remaining wall-clock budget is exhausted)"
+            _append(log, f"\n## stopped before turn {turns}: wall-clock budget exhausted")
+            break
         data = _chat(model, messages, tools, base_url, key)
         tokens += int((data.get("usage") or {}).get("total_tokens") or 0)
         msg = data["choices"][0]["message"]

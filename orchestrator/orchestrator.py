@@ -246,6 +246,38 @@ def stop_requested(cur, t: dict) -> bool:
     return row["stop_seq"] is not None and row["stop_seq"] > (row["spawn_seq"] or 0)
 
 
+def remaining_budget(cur, t: dict) -> dict:
+    """Wall-clock seconds and tokens left in the current enforcement window
+    (same window as record_spend: work since the latest human requeue)."""
+    cur.execute(
+        """select coalesce(sum(wall_clock_seconds), 0) as secs,
+                  coalesce(sum(tokens), 0) as toks
+           from spend_ledger
+           where ticket_id = %s
+             and recorded_at >= coalesce(
+               (select max(created_at) from events
+                where ticket_id = %s
+                  and kind = 'ticket.state_changed'
+                  and payload ->> 'trigger' = 'human_resolved'),
+               '-infinity'::timestamptz)""",
+        (t["id"], t["id"]))
+    row = cur.fetchone()
+    budget = t.get("budget") or {}
+    return {
+        "seconds": max(0, int(budget.get("wall_clock_minutes") or 0) * 60 - int(row["secs"])),
+        "tokens": max(0, int(budget.get("tokens") or 0) - int(row["toks"])),
+    }
+
+
+def attach_remaining_budget(cur, job_ticket: dict) -> None:
+    """Give the runner the budget that is actually left, so a step's timeout can
+    shrink to fit instead of overshooting the ticket's wall-clock cap by a whole
+    flat step timeout. Set on the pool's copy only — workers never touch the DB,
+    and the execution zone in the DB changes only via transition_ticket()."""
+    job_ticket["execution"] = {**(job_ticket.get("execution") or {}),
+                               "budget_remaining": remaining_budget(cur, job_ticket)}
+
+
 def dead_dependencies(cur, t: dict) -> list[str]:
     """Dependencies that can never complete. The dispatchable view waits for every
     blocked_by ticket to reach 'done'; an abandoned dependency never will, so its
@@ -306,17 +338,22 @@ def _with_feedback(execution: dict, entry: str) -> list[str]:
     return (execution.get("feedback") or []) + [entry]
 
 
-def _pump(t: dict, phase: str, fn) -> tuple[str, object]:
+def _pump(t: dict, phase: str, fn, prepare=None) -> tuple[str, object]:
     """Drive a slow backend step through POOL without blocking the tick.
 
     Returns ('running', None) while work is in flight, ('done', result) once it
     finishes, or ('error', exc) if it raised. The step runs on a copy of the ticket
     (workers never touch the DB); the caller applies the resulting transition. In sim
     the pool is inline, so this collapses to a same-tick call and behavior is unchanged.
+    `prepare` runs once on the copy just before submit — the tick thread's chance to
+    attach DB-derived facts (e.g. remaining budget) the DB-free worker may not read.
     """
     key = (t["id"], t["execution"].get("attempt", 1), phase)
     if POOL.status(key) == "absent":
-        POOL.submit(key, fn, dict(t))
+        job_ticket = dict(t)
+        if prepare:
+            prepare(job_ticket)
+        POOL.submit(key, fn, job_ticket)
     if POOL.status(key) == "running":
         return "running", None
     try:
@@ -431,7 +468,8 @@ def advance(cur, t: dict) -> int:
                                   "recovery_issue": None, "recovery_notes": None}})
 
     elif state == "in_progress":
-        phase, result = _pump(t, "build", BACKEND.build)
+        phase, result = _pump(t, "build", BACKEND.build,
+                              prepare=lambda jt: attach_remaining_budget(cur, jt))
         if phase == "running":
             return 0                      # agent still working (off-thread); collect later
         if phase == "error":
@@ -535,7 +573,8 @@ def advance(cur, t: dict) -> int:
                         "note": "checks failed after max attempts"})
 
     elif state == "in_review":
-        phase, rev = _pump(t, "review", BACKEND.review)
+        phase, rev = _pump(t, "review", BACKEND.review,
+                           prepare=lambda jt: attach_remaining_budget(cur, jt))
         if phase == "running":
             return 0                      # reviewer still reading the diff (off-thread)
         if phase == "error":
@@ -676,7 +715,8 @@ def advance(cur, t: dict) -> int:
                 context.refresh_for_ticket(cur, t)
             return 1
 
-        phase, recovery = _pump(t, "recovery", BACKEND.recover)
+        phase, recovery = _pump(t, "recovery", BACKEND.recover,
+                                prepare=lambda jt: attach_remaining_budget(cur, jt))
         if phase == "running":
             return 0
         if phase == "error":

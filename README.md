@@ -284,7 +284,13 @@ connection resets) retry on their own separate cap (`AGENT_TRACKER_INFRA_RETRIES
 default 3, reset per completed build) and never consume `budget.attempts` — attempts
 are reserved for work that was actually built and judged by CI/review, so a flaky
 network cannot escalate a healthy ticket. Spend is still metered during those retries,
-so the ticket budget bounds the loop either way. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;
+so the ticket budget bounds the loop either way. The budget also shapes execution
+mid-flight, not just after the fact: at dispatch each builder/reviewer/recovery step
+receives the ticket's *remaining* wall-clock budget and its timeout shrinks to fit
+(never below a 60-second floor — a guaranteed-timeout call would only burn tokens),
+and the OpenAI-compatible loop additionally stops at a turn boundary once the
+remaining token budget is spent. A step can no longer overshoot the wall-clock cap
+by a whole flat timeout. `AGENT_TRACKER_RECOVERY_MODEL` selects a dedicated model;
 when unset, recovery uses the ticket's assigned model. Recovery transcripts appear beside
 builder and reviewer transcripts, and their usage is recorded with spend role `recovery`.
 New tickets default to an 8M-token/90-minute envelope so all three bounded cycles and
