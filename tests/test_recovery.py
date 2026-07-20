@@ -43,6 +43,7 @@ class Orchestration(unittest.TestCase):
         result = {"resolved": True, "action": "retry", "notes": "false rejection",
                   "tokens": 0, "usd": 0, "changed_files": []}
         with mock.patch.object(orch, "BACKEND", SimpleNamespace(live=False, recover=None)), \
+             mock.patch.object(orch, "stop_requested", return_value=False), \
              mock.patch.object(orch, "_pump", return_value=("done", result)), \
              mock.patch.object(orch, "transition") as transition:
             self.assertEqual(orch.advance(object(), ticket()), 1)
@@ -56,6 +57,7 @@ class Orchestration(unittest.TestCase):
         result = {"resolved": False, "action": "needs_human", "notes": "ambiguous",
                   "tokens": 0, "usd": 0, "changed_files": []}
         with mock.patch.object(orch, "BACKEND", SimpleNamespace(live=False, recover=None)), \
+             mock.patch.object(orch, "stop_requested", return_value=False), \
              mock.patch.object(orch, "_pump", return_value=("done", result)), \
              mock.patch.object(orch, "transition") as transition:
             orch.advance(object(), ticket())
@@ -65,6 +67,7 @@ class Orchestration(unittest.TestCase):
     def test_cycle_limit_escalates_without_running_another_agent(self):
         with mock.patch.object(orch, "MAX_RECOVERY_CYCLES", 1), \
              mock.patch.object(orch, "BACKEND", SimpleNamespace(live=False)), \
+             mock.patch.object(orch, "stop_requested", return_value=False), \
              mock.patch.object(orch, "_pump") as pump, \
              mock.patch.object(orch, "transition") as transition:
             orch.advance(object(), ticket(cycles=1))
@@ -173,11 +176,19 @@ class LiveBackend(unittest.TestCase):
 
 
 class ClaudeDiagnostics(unittest.TestCase):
+    # run_claude spawns via Popen (so a human stop can kill the tree); the fake
+    # matches that surface: communicate() -> (stdout, stderr) plus returncode.
+    @staticmethod
+    def _proc(returncode, stdout, stderr=""):
+        proc = mock.Mock(returncode=returncode)
+        proc.communicate.return_value = (stdout, stderr)
+        return proc
+
     def test_cli_worker_disables_ambient_plugins_and_mcp_servers(self):
         response = {"is_error": False, "result": "done", "usage": {}}
-        proc = mock.Mock(returncode=0, stdout=json.dumps(response), stderr="")
+        proc = self._proc(0, json.dumps(response))
         with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
-             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc) as run:
+             mock.patch("orchestrator.agents_live.subprocess.Popen", return_value=proc) as run:
             agents_live.run_claude("work", ".", "Read")
 
         argv = run.call_args.args[0]
@@ -185,9 +196,9 @@ class ClaudeDiagnostics(unittest.TestCase):
 
     def test_cli_only_advertises_tools_that_can_be_allowed(self):
         response = {"is_error": False, "result": "done", "usage": {}}
-        proc = mock.Mock(returncode=0, stdout=json.dumps(response), stderr="")
+        proc = self._proc(0, json.dumps(response))
         with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
-             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc) as run:
+             mock.patch("orchestrator.agents_live.subprocess.Popen", return_value=proc) as run:
             agents_live.run_claude("work", ".", "Read,Bash(python -m unittest*)")
 
         argv = run.call_args.args[0]
@@ -195,9 +206,9 @@ class ClaudeDiagnostics(unittest.TestCase):
 
     def test_cli_can_run_a_tool_free_planner_call(self):
         response = {"is_error": False, "result": "[]", "usage": {}}
-        proc = mock.Mock(returncode=0, stdout=json.dumps(response), stderr="")
+        proc = self._proc(0, json.dumps(response))
         with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
-             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc) as run:
+             mock.patch("orchestrator.agents_live.subprocess.Popen", return_value=proc) as run:
             agents_live.run_claude("plan", ".", "", max_turns=2)
 
         argv = run.call_args.args[0]
@@ -207,10 +218,10 @@ class ClaudeDiagnostics(unittest.TestCase):
         response = {"is_error": False, "result": "", "usage": {},
                     "structured_output": [{"q": "Language?", "why": "stack",
                                            "suggest": "Python"}]}
-        proc = mock.Mock(returncode=0, stdout=json.dumps(response), stderr="")
+        proc = self._proc(0, json.dumps(response))
         schema = {"type": "array"}
         with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
-             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc) as run:
+             mock.patch("orchestrator.agents_live.subprocess.Popen", return_value=proc) as run:
             result = agents_live.run_claude("plan", ".", "", json_schema=schema)
 
         argv = run.call_args.args[0]
@@ -220,9 +231,9 @@ class ClaudeDiagnostics(unittest.TestCase):
     def test_structured_cli_failure_never_becomes_an_empty_error(self):
         response = {"is_error": True, "subtype": "error_max_turns",
                     "terminal_reason": "max_turns", "permission_denials": ["Bash(npm test)"]}
-        proc = mock.Mock(returncode=1, stdout=json.dumps(response), stderr="")
+        proc = self._proc(1, json.dumps(response))
         with mock.patch("orchestrator.agents_live._claude_argv", return_value=["claude"]), \
-             mock.patch("orchestrator.agents_live.subprocess.run", return_value=proc):
+             mock.patch("orchestrator.agents_live.subprocess.Popen", return_value=proc):
             with self.assertRaisesRegex(RuntimeError, "error_max_turns"):
                 agents_live.run_claude("work", ".", "Read")
 

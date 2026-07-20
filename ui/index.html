@@ -638,7 +638,7 @@ function renderDetail(d, preserveScroll=true){
 
   $("#modal-body").innerHTML = `
     <div class="mhead"><span class="mid">${esc(t.id)}</span>
-      <span class="mstate">${esc(label(t.state))}</span>${d.building?`<span class="mstate" style="color:var(--purple)">building…</span>`:""}</div>
+      <span class="mstate">${esc(label(t.state))}</span>${d.building?`<span class="mstate" style="color:var(--purple)">building…</span>`:""}${["in_progress","verifying","in_review","blocked"].includes(t.state)?`<button class="danger" style="margin-left:auto" onclick="stopTicket('${esc(t.id)}')" title="Stop the agent working on this ticket. The sandbox is preserved as-is and the ticket goes to the human queue.">⏹ stop</button>`:""}</div>
     <div class="mtitle">${esc(t.title||"")}</div>
     <div class="mrow">${meta.map(m=>`<span class="mstate">${m}</span>`).join(" ")}</div>
     <div class="mrow"><b>goal</b>${esc(sp.goal||"")}</div>
@@ -883,6 +883,12 @@ window.abandonTicket = async id => {
   if(!window.confirm("Abandon "+id+" for good? It leaves the human queue and never runs again.")) return;
   await api("/api/abandon?id="+encodeURIComponent(id), "POST");
   if(document.activeElement) document.activeElement.blur();
+  tickPoll();
+};
+window.stopTicket = async id => {
+  if(!window.confirm("Stop the agent working on "+id+"?\nIts sandbox is preserved as-is and the ticket goes to the human queue — re-queue it from there to resume.")) return;
+  const j = await api("/api/stop?id="+encodeURIComponent(id), "POST");
+  if(j && j.ok===false) alert("Can't stop "+id+": "+(j.error||"unknown error"));
   tickPoll();
 };
 window.buildEpic = async id => {

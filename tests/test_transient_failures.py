@@ -31,6 +31,7 @@ class _SpendCur:
 class TransientFailures(unittest.TestCase):
     def _advance(self, t, error):
         with mock.patch.object(orch, "BACKEND", SimpleNamespace(live=True, build=None)), \
+             mock.patch.object(orch, "stop_requested", return_value=False), \
              mock.patch.object(orch, "_pump", return_value=("error", error)), \
              mock.patch.object(orch, "transition") as transition:
             self.assertEqual(orch.advance(_SpendCur(), t), 1)
@@ -64,6 +65,7 @@ class TransientFailures(unittest.TestCase):
         result = {"note": "1 turns, $0.00", "tokens": 0, "usd": 0.0, "seconds": 0,
                   "diff_nonempty": True, "changed_files": ["f.py"]}
         with mock.patch.object(orch, "BACKEND", SimpleNamespace(live=True, build=None)), \
+             mock.patch.object(orch, "stop_requested", return_value=False), \
              mock.patch.object(orch, "_pump", return_value=("done", result)), \
              mock.patch.object(orch, "transition") as transition:
             self.assertEqual(orch.advance(_SpendCur(), ticket(infra_retries=2)), 1)

@@ -32,8 +32,8 @@ except ImportError:  # pragma: no cover
     raise SystemExit('the UI needs: pip install "psycopg[binary]"')
 
 from orchestrator import orchestrator as orch  # noqa: E402
-from orchestrator import (backends, calibrate, codex_live, context, dispatcher, planner,
-                          pool, projects, runners, sandbox)  # noqa: E402
+from orchestrator import (backends, calibrate, cancellation, codex_live, context,
+                          dispatcher, planner, pool, projects, runners, sandbox)  # noqa: E402
 
 DSN = orch.DSN
 INDEX_PATH = Path(__file__).parent / "index.html"
@@ -709,6 +709,29 @@ def abandon(conn, ticket_id: str) -> None:
     conn.commit()
 
 
+STOPPABLE_STATES = ("in_progress", "verifying", "in_review", "blocked")
+
+
+def request_stop(conn, ticket_id: str) -> dict:
+    """Human stops in-flight agent work on one ticket. The event is the durable
+    signal every orchestrator process polls (so a UI stop reaches a CLI-owned
+    build too); the local cancel kills any runner THIS process owns, which makes
+    the stop land in seconds. The sandbox is preserved for the human gate."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("select state from tickets where id = %s", (ticket_id,))
+        row = cur.fetchone()
+        if row is None:
+            raise ValueError(f"no such ticket: {ticket_id}")
+        if row["state"] not in STOPPABLE_STATES:
+            raise ValueError(f"{ticket_id} is {row['state']} — nothing to stop")
+        cur.execute("""insert into events (ticket_id, kind, payload, actor)
+                       values (%s, 'human.stop_requested', '{}'::jsonb, 'human:ui')""",
+                    (ticket_id,))
+    conn.commit()
+    killed = cancellation.cancel(ticket_id)
+    return {"id": ticket_id, "killed_local_runner": killed}
+
+
 def _use(backend, pool_) -> None:
     """Point the orchestrator's module globals at a backend + its matching pool."""
     orch.BACKEND, orch.POOL = backend, pool_
@@ -949,6 +972,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, **update_ticket(conn, self._body())})
                 elif path == "/api/abandon":
                     abandon(conn, qs.get("id", [""])[0]); self._json({"ok": True})
+                elif path == "/api/stop":
+                    self._json({"ok": True, **request_stop(conn, qs.get("id", [""])[0])})
                 elif path == "/api/run":
                     self._json({"ok": True, "started": start_run()})
                 elif path == "/api/build":

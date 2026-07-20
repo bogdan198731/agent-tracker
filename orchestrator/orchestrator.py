@@ -28,7 +28,8 @@ try:
 except ImportError:  # pragma: no cover
     raise SystemExit('the DB-backed orchestrator needs: pip install "psycopg[binary]"')
 
-from . import backends, context, dispatcher, marketplace, pool, postmortem, rails, runners
+from . import (backends, cancellation, context, dispatcher, marketplace, pool,
+               postmortem, rails, runners)
 
 DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
 LIVE = os.environ.get("AGENT_TRACKER_LIVE") == "1"
@@ -221,6 +222,30 @@ def run_postmortem(cur, t: dict) -> None:
                               "rules": [r["id"] for r in learned["lint_rules"]]})))
 
 
+# The pumped step a human stop must interrupt, and the legal route to the human
+# gate from each stoppable state (mirroring the crash routes those states use).
+_STOP_PHASES = {"in_progress": "build", "verifying": "checks",
+                "in_review": "review", "blocked": "recovery"}
+_STOP_ROUTES = {"in_progress": ("needs_human", None),  # actor filled with assignee
+                "verifying": ("checks_failed_exhausted", "ci:local-runner"),
+                "in_review": ("review_flagged", "agent:reviewer-1"),
+                "blocked": ("triage_escalated", "agent:triage-1")}
+
+
+def stop_requested(cur, t: dict) -> bool:
+    """A human clicked stop after this run's worker was spawned. The event is the
+    durable cross-process signal (a UI stop reaches a CLI-owned build); a fresh
+    worker_spawned after a requeue consumes older stops."""
+    cur.execute(
+        """select max(seq) filter (where kind = 'human.stop_requested') as stop_seq,
+                  max(seq) filter (where kind = 'ticket.state_changed'
+                                   and payload ->> 'trigger' = 'worker_spawned') as spawn_seq
+           from events where ticket_id = %s""",
+        (t["id"],))
+    row = cur.fetchone()
+    return row["stop_seq"] is not None and row["stop_seq"] > (row["spawn_seq"] or 0)
+
+
 def dead_dependencies(cur, t: dict) -> list[str]:
     """Dependencies that can never complete. The dispatchable view waits for every
     blocked_by ticket to reach 'done'; an abandoned dependency never will, so its
@@ -320,6 +345,32 @@ def advance(cur, t: dict) -> int:
                                 "link(s); or abandon this ticket too."})
             return 1
 
+    # A human may stop in-flight agent work. The event is the durable signal; the
+    # local cancel kills any runner THIS process owns so the stop lands fast. The
+    # step's pending result is discarded — the sandbox worktree keeps the work and
+    # is frozen for the human gate; the step's spend was already metered.
+    if state in _STOP_PHASES and stop_requested(cur, t):
+        cancellation.cancel(tid)
+        key = (tid, attempt, _STOP_PHASES[state])
+        if POOL.status(key) == "running":
+            return 0                      # the kill errors the step out shortly
+        if POOL.status(key) == "ready":
+            try:
+                POOL.take(key)            # discard — killed runners raise here
+            except Exception:  # noqa: BLE001
+                pass
+        trigger, actor = _STOP_ROUTES[state]
+        actor = actor or f"agent:{execution.get('assignee', 'builder')}"
+        cancellation.clear(tid)
+        transition(cur, tid, trigger, actor,
+                   {"execution": {"human_stopped": True, "resume_sandbox": True,
+                                  "recovery_issue":
+                                  "Stopped by a human while " +
+                                  state.replace("_", " ") +
+                                  "; the sandbox is preserved as-is."},
+                    "note": "stopped by human"})
+        return 1
+
     if state == "draft":
         problems = rails.spec_lint(t) + rails.check_learned_rules(t, load_lint_rules(cur))
         if problems:
@@ -376,7 +427,7 @@ def advance(cur, t: dict) -> int:
         transition(cur, tid, "worker_spawned", "system:orchestrator",
                    {"execution": {"attempt": attempt, "feedback": feedback,
                                   "resume_sandbox": False, "recovery_cycles": 0,
-                                  "infra_retries": 0,
+                                  "infra_retries": 0, "human_stopped": False,
                                   "recovery_issue": None, "recovery_notes": None}})
 
     elif state == "in_progress":

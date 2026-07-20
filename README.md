@@ -74,7 +74,14 @@ build, CI gate, review, merge — while the sim board keeps working for everythi
 asks for confirmation first because it spends real model budget, and it's guarded so it
 can't overlap a sim Run (one run at a time; the live backend is swapped in and always
 restored to sim afterward). With the marketplace toggle on it routes to whichever
-registered agent wins the auction; off, it uses the default Claude builder.
+registered agent wins the auction; off, it uses the default Claude builder. Once work is
+in flight, the detail view of any building ticket has a **⏹ stop** button: it writes a
+`human.stop_requested` event (the durable, auditable signal — it reaches builds owned by a
+CLI-launched orchestrator too) and kills the local runner's process tree, so the stop
+lands in seconds instead of at the step's timeout. The stopped ticket keeps its sandbox
+exactly as the agent left it and goes to the human queue, where **Save & re-queue**
+resumes it; no recovery agent is spawned on the way (a human said stop — the system
+spends nothing more).
 
 Click any ticket card to open its **detail view** — the audit trail the system's built to
 produce: the full event timeline (every state change with its trigger and actor), spend

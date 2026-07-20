@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import agents_live
+from . import agents_live, cancellation
 from .commands import command_env, resolve_argv
 
 OPENAI_BASE = os.environ.get("AGENT_TRACKER_OPENAI_BASE", "https://api.openai.com/v1")
@@ -203,7 +203,8 @@ def run_builder(ticket: dict, worktree: str) -> dict:
             read_only=False, max_turns=25,
             agent_id=route.get("agent_id") or route.get("assignee"),
             base=ep.get("base"), price=ep.get("price"),
-            log=_live_log(ticket, "builder"), acceptance=ticket.get("acceptance"))
+            log=_live_log(ticket, "builder"), acceptance=ticket.get("acceptance"),
+            ticket_id=ticket["id"])
 
     return _capacity_failover(ticket, "builder", primary, invoke)
 
@@ -308,7 +309,8 @@ def run_reviewer(ticket: dict, worktree: str, diff: str) -> dict:
             base=ep.get("base"), price=ep.get("price"),
             log=_live_log(ticket, "reviewer"),
             acceptance=[item for item in ticket.get("acceptance", [])
-                        if item.get("kind") != "setup"])
+                        if item.get("kind") != "setup"],
+            ticket_id=ticket["id"])
         return {**res, "verdict": agents_live.parse_verdict(res["text"]),
                 "notes": res["text"]}
 
@@ -336,7 +338,8 @@ def run_recovery(ticket: dict, worktree: str, issue: str) -> dict:
             read_only=False, max_turns=20,
             agent_id=route.get("agent_id") or "recovery",
             base=ep.get("base"), price=ep.get("price"),
-            log=_live_log(ticket, "recovery"), acceptance=ticket.get("acceptance"))
+            log=_live_log(ticket, "recovery"), acceptance=ticket.get("acceptance"),
+            ticket_id=ticket["id"])
         return {**res, "action": agents_live.parse_recovery(res["text"]),
                 "contract_valid": agents_live.recovery_contract_valid(res["text"]),
                 "notes": res["text"]}
@@ -451,7 +454,8 @@ def _brief(s: str, n: int = 200) -> str:
 def _openai_agent(prompt: str, worktree: str, model: str, read_only: bool, max_turns: int,
                   agent_id: str | None = None, base: str | None = None,
                   price: float | None = None, log: Path | None = None,
-                  acceptance: list[dict] | None = None) -> dict:
+                  acceptance: list[dict] | None = None,
+                  ticket_id: str | None = None) -> dict:
     base_url = base or OPENAI_BASE          # per-agent endpoint, else the global default
     key = _resolve_key(agent_id)
     wt = Path(worktree)
@@ -468,6 +472,10 @@ def _openai_agent(prompt: str, worktree: str, model: str, read_only: bool, max_t
     tokens, text, turns = 0, "", 0
     started = time.monotonic()
     for turns in range(1, max_turns + 1):
+        # No subprocess to kill in this lane — honor a human stop at the next
+        # turn boundary instead (bounded by one model call + its tool runs).
+        if cancellation.cancelled(ticket_id):
+            raise cancellation.BuildCancelled(f"stopped by human after {turns - 1} turns")
         data = _chat(model, messages, tools, base_url, key)
         tokens += int((data.get("usage") or {}).get("total_tokens") or 0)
         msg = data["choices"][0]["message"]

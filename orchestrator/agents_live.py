@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import time
 
+from . import cancellation
+
 BUILDER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash(python -m unittest*)"
 REVIEWER_TOOLS = "Read,Glob,Grep"  # adversarial reviewer: look, don't touch
 
@@ -65,7 +67,8 @@ def _claude_argv() -> list[str]:
 
 def run_claude(prompt: str, cwd: str, allowed_tools: str,
                model: str | None = None, max_turns: int = 25,
-               timeout: int = 600, json_schema: dict | None = None) -> dict:
+               timeout: int = 600, json_schema: dict | None = None,
+               ticket_id: str | None = None) -> dict:
     # --allowedTools grants permissions but does not remove other tools from the
     # model's tool list. Keep the advertised built-ins aligned with the grants so
     # Claude cannot spend turns requesting a tool that will inevitably be denied.
@@ -91,14 +94,25 @@ def run_claude(prompt: str, cwd: str, allowed_tools: str,
     if json_schema:
         argv += ["--json-schema", json.dumps(json_schema, separators=(",", ":"))]
     started = time.monotonic()
-    proc = subprocess.run(
-        argv, input=prompt, cwd=cwd, capture_output=True,
-        text=True, encoding="utf-8", errors="replace", timeout=timeout,
+    # Popen instead of subprocess.run so a human stop can kill the CLI tree
+    # mid-build; behavior on timeout matches run() (kill, then re-raise).
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=cwd, text=True, encoding="utf-8", errors="replace",
     )
-    if not proc.stdout.strip():
+    cancellation.register(ticket_id, proc)
+    try:
+        stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        cancellation.kill_tree(proc)
+        proc.wait(timeout=20)
+        raise
+    finally:
+        cancellation.unregister(ticket_id, proc)
+    if not stdout.strip():
         raise RuntimeError(f"claude produced no output (exit {proc.returncode}): "
-                           f"{proc.stderr.strip()[:500]}")
-    data = json.loads(proc.stdout)
+                           f"{stderr.strip()[:500]}")
+    data = json.loads(stdout)
     if proc.returncode != 0 or data.get("is_error"):
         detail = str(data.get("result") or data.get("error") or "").strip()
         if not detail:
@@ -106,7 +120,7 @@ def run_claude(prompt: str, cwd: str, allowed_tools: str,
                           ("subtype", "api_error_status", "stop_reason", "terminal_reason",
                            "permission_denials") if data.get(k) not in (None, "", [])}
             detail = json.dumps(diagnostic, ensure_ascii=False) if diagnostic else ""
-        detail = detail or proc.stderr.strip() or "Claude returned no diagnostic"
+        detail = detail or stderr.strip() or "Claude returned no diagnostic"
         raise RuntimeError(f"claude failed (exit {proc.returncode}): "
                            f"{detail[:700]}")
     usage = data.get("usage") or {}
@@ -297,6 +311,7 @@ def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
     return run_claude(
         builder_prompt(ticket), cwd=worktree, allowed_tools=worker_tools(ticket),
         model=model or os.environ.get("AGENT_TRACKER_BUILDER_MODEL"),
+        ticket_id=ticket["id"],
     )
 
 
@@ -305,7 +320,7 @@ def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = Non
     result = run_claude(
         reviewer_prompt(ticket, diff), cwd=worktree, allowed_tools=REVIEWER_TOOLS,
         model=model or os.environ.get("AGENT_TRACKER_REVIEWER_MODEL"),
-        max_turns=15,
+        max_turns=15, ticket_id=ticket["id"],
     )
     return {**result, "verdict": parse_verdict(result["text"]), "notes": result["text"]}
 
@@ -315,6 +330,7 @@ def run_recovery(ticket: dict, worktree: str, issue: str,
     result = run_claude(
         recovery_prompt(ticket, issue), cwd=worktree, allowed_tools=worker_tools(ticket),
         model=model or os.environ.get("AGENT_TRACKER_RECOVERY_MODEL"), max_turns=20,
+        ticket_id=ticket["id"],
     )
     return {**result, "action": parse_recovery(result["text"]),
             "contract_valid": recovery_contract_valid(result["text"]),

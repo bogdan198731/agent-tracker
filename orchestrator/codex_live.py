@@ -12,6 +12,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import cancellation
+
 _SANDBOX_BIN = Path.home() / ".codex" / ".sandbox-bin" / "codex.exe"
 _CODEX_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("AGENT_TRACKER_CODEX_WIP", "1"))))
 _HEALTH_LOCK = threading.Lock()
@@ -170,18 +172,7 @@ def _last_message(stdout: str) -> str:
     return messages[-1].strip() if messages else ""
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-    else:  # pragma: no cover - Windows is the primary deployment
-        import signal
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+_kill_tree = cancellation.kill_tree  # one tree-kill implementation for every runner
 
 
 def _diagnostic(blob: str) -> str:
@@ -229,7 +220,7 @@ def _codex_env() -> dict[str, str]:
 
 def run_codex(prompt: str, cwd: str, sandbox: str = "workspace-write",
               model: str | None = None, timeout: int | None = None,
-              log: Path | None = None) -> dict:
+              log: Path | None = None, ticket_id: str | None = None) -> dict:
     """Run Codex, stream JSONL to a ticket log, and fail closed on every CLI error."""
     exe = codex_exe()
     timeout = timeout or int(os.environ.get("AGENT_TRACKER_CODEX_TIMEOUT", "900"))
@@ -277,6 +268,7 @@ def run_codex(prompt: str, cwd: str, sandbox: str = "workspace-write",
         except Exception:
             cleanup_output()
             raise
+        cancellation.register(ticket_id, proc)  # a human stop kills this tree
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
 
@@ -307,6 +299,7 @@ def run_codex(prompt: str, cwd: str, sandbox: str = "workspace-write",
                 f"codex exec timed out after {timeout}s; process tree terminated",
                 seconds=elapsed, tokens=used, queue_seconds=queue_seconds) from exc
         finally:
+            cancellation.unregister(ticket_id, proc)
             for reader in readers:
                 reader.join(timeout=10)
 
@@ -404,8 +397,8 @@ def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
     log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
                                          "builder-log")
     prompt = agents_live.builder_prompt(ticket) + _sandbox_verification_rule()
-    return run_codex(prompt, worktree,
-                     sandbox="workspace-write", model=model, log=log)
+    return run_codex(prompt, worktree, sandbox="workspace-write", model=model,
+                     log=log, ticket_id=ticket["id"])
 
 
 def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = None) -> dict:
@@ -413,7 +406,7 @@ def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = Non
     log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
                                          "reviewer-log")
     res = run_codex(agents_live.reviewer_prompt(ticket, diff), worktree,
-                    sandbox="read-only", model=model, log=log)
+                    sandbox="read-only", model=model, log=log, ticket_id=ticket["id"])
     return {**res, "verdict": agents_live.parse_verdict(res["text"]), "notes": res["text"]}
 
 
@@ -423,7 +416,8 @@ def run_recovery(ticket: dict, worktree: str, issue: str,
     log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
                                          "recovery-log")
     prompt = agents_live.recovery_prompt(ticket, issue) + _sandbox_verification_rule()
-    res = run_codex(prompt, worktree, sandbox="workspace-write", model=model, log=log)
+    res = run_codex(prompt, worktree, sandbox="workspace-write", model=model,
+                    log=log, ticket_id=ticket["id"])
     return {**res, "action": agents_live.parse_recovery(res["text"]),
             "contract_valid": agents_live.recovery_contract_valid(res["text"]),
             "notes": res["text"]}
