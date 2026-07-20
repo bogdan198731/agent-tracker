@@ -39,6 +39,41 @@ DSN = orch.DSN
 INDEX_PATH = Path(__file__).parent / "index.html"
 PORT = 8000
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
+
+
+def _host_of(value: str | None) -> str | None:
+    """The bare host of a Host header or an Origin/Referer URL, port stripped."""
+    if not value:
+        return None
+    if "//" in value:
+        value = urlparse(value).netloc
+    host = value.strip().lower()
+    if host.startswith("["):                       # [::1]:8000
+        return host.split("]")[0] + "]"
+    return host.split(":")[0]
+
+
+def request_blocked(headers, method: str) -> str | None:
+    """Reject browser requests that did not come from this dashboard itself.
+
+    The server is loopback-only, but a hostile page in the operator's browser
+    can still fire cross-site POSTs at localhost (classic CSRF — /api/build
+    spends real money, /api/reset wipes the board), and DNS rebinding can make
+    a remote origin read local responses. Rule: the Host header must be a
+    loopback host on every request, and a present Origin (or Referer) on a
+    POST must be loopback too. Clients that send neither header (curl,
+    scripts, tests) are untouched — CSRF is a browser problem."""
+    host = _host_of(headers.get("Host"))
+    if host is not None and host not in _LOOPBACK_HOSTS:
+        return f"non-local Host '{host}'"
+    if method == "POST":
+        source = _host_of(headers.get("Origin") or headers.get("Referer"))
+        if source is not None and source not in _LOOPBACK_HOSTS:
+            return f"cross-site request from '{source}'"
+    return None
+
+
 _run_lock = threading.Lock()
 # sim and live share the module-global backend, so a sim run is exclusive; but several
 # live builds may run at once — they share one live thread pool and build concurrently.
@@ -919,6 +954,10 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self) -> None:
+        blocked = request_blocked(self.headers, "GET")
+        if blocked:
+            self._send(403, f"forbidden: {blocked}".encode(), "text/plain")
+            return
         path = urlparse(self.path).path
         if path == "/":
             self._send(200, INDEX_PATH.read_text(encoding="utf-8").encode(),
@@ -944,6 +983,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
 
     def do_POST(self) -> None:
+        blocked = request_blocked(self.headers, "POST")
+        if blocked:
+            self._json({"ok": False, "error": "forbidden: " + blocked}, status=403)
+            return
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
         try:

@@ -89,6 +89,7 @@ class HttpErrors(unittest.TestCase):
     def _handler(path="/api/ticket"):
         handler = object.__new__(server.Handler)
         handler.path = path
+        handler.headers = {"Host": "localhost:8000"}
         handler._json = mock.Mock()
         return handler
 
