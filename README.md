@@ -183,8 +183,8 @@ is provider-neutral. A registered agent's model string picks the runner: `claude
 Claude Code CLI; `codex` (or `codex/<model>`) uses the **Codex CLI** headlessly — billed to
 the machine's ChatGPT login, no API key, with Codex's own sandbox scoping the builder to the
 worktree (note: OpenAI's codex *API* models are Responses-API-only, so the CLI is the way to
-get actual codex models here); anything else uses one OpenAI-compatible agentic loop that covers OpenAI,
-OpenRouter, Groq, and a local Ollama server — you only change the endpoint:
+get actual codex models here); `ollama/<model>` uses the local Ollama server; anything else
+uses one OpenAI-compatible agentic loop covering OpenAI, OpenRouter, and Groq.
 
 ```powershell
 $env:AGENT_TRACKER_OPENAI_BASE = "https://api.openai.com/v1"   # or OpenRouter/Groq, or
@@ -193,11 +193,19 @@ $env:AGENT_TRACKER_OPENAI_KEY  = "sk-..."                       # unset for loca
 ```
 Better, set the endpoint **per agent** in the UI **Agents** panel (base URL field) so
 different providers compete in the *same* auction — a `gpt-4o` agent against a local
-`ollama/qwen2.5-coder` against Claude. The base URL is stored on the agent; the **API key
+`ollama/gpt-oss:20b` against Claude. The base URL is stored on the agent; the **API key
 is not** — it's read from `AGENT_TRACKER_KEY_<AGENT_ID>` (the panel tells you the exact var
 when you register), keeping secrets out of the database per the design's secrets-broker
 principle. Turn on **marketplace** and each agent bids; cost comes from the endpoint's
 `usage` (a local endpoint is free), so the budget guard and reputation work unchanged.
+
+The launcher probes Ollama's local model list and non-destructively registers an active
+builder named `ollama` when a usable installed model is available. The Agents panel also
+has a **Detect Ollama** button, lists the models found on the machine, and shows a health
+dot. `AGENT_TRACKER_OLLAMA_BASE` changes the default server
+(`http://127.0.0.1:11434`); `AGENT_TRACKER_OLLAMA_MODEL` pins the installed model to enroll.
+Ollama's roster-only prefix is removed before the request, so `ollama/gpt-oss:20b` is sent
+to Ollama as `gpt-oss:20b`. Local Ollama does not require an API key.
 
 ### Codex diagnostics and limits
 
@@ -305,8 +313,10 @@ When a planner, builder, reviewer, or recovery provider reports a usage, quota, 
 overload, or capacity limit, the router automatically tries active Agents-panel entries on other
 quota boundaries. Detection is typed where possible — an HTTP 402/429/503/529 decides by
 status code alone (so a 500 whose body mentions "rate limit" never triggers failover), with
-quota/limit phrases as the fallback for CLI lanes whose diagnostics arrive as text. Claude and Codex are distinct providers; OpenAI-compatible agents are
-separated by endpoint host, so a local Ollama server can take over from OpenAI or
+quota/limit phrases as the fallback for CLI lanes whose diagnostics arrive as text.
+Endpoint outages also authorize another provider. Claude, Codex, and Ollama are distinct
+providers; other OpenAI-compatible agents are separated by endpoint host, so a local
+Ollama server can take over from OpenAI or
 OpenRouter. Candidates are ordered by calibrated expected cost. A successful switch is
 recorded as `provider.failover`, and for builders the selected agent becomes the ticket's
 active route for later phases. Multi-call planning requests also keep the selected fallback
@@ -405,6 +415,22 @@ decides; keep the suggestions or edit them, then *Plan with these decisions*. An
 passed to the decomposition as **binding decisions**, stored on the epic
 (`spec.decisions`), and shown in the epic's dependency-graph modal. A specific-enough
 epic gets zero questions and plans immediately; editing the goal clears stale questions.
+
+If the prompt includes a user-facing UI, the interview always pauses at a visual-direction
+gate first. The planner proposes **2–3 product-specific UI templates** with miniature
+layout previews; the human selects one before any tickets are created. The same gate runs
+for the **New task** form (without the epic's broader architecture interview). The chosen
+template travels in the ticket/epic and child-ticket `spec.decisions`, reaches builder,
+reviewer, and recovery prompts as a binding
+requirement, and is attributed in the event log as `human.ui_template_selected`. Backend,
+library, API-only, and CLI prompts continue without this UI choice.
+
+**Save draft for later** captures a direct ticket without calling a model. If the
+planner is unavailable during normal creation, the form also saves a draft. These
+tickets carry an explicit pending UI review, recorded in the event log. Spec lint
+holds them in `draft` until a human opens the ticket, enters a visual direction or
+confirms **No visual UI changes**, and saves. That decision is stored and audited;
+the ticket then passes through the usual execution and review gates.
 
 ```powershell
 python -m unittest tests.test_planner -v                 # no model, zero cost

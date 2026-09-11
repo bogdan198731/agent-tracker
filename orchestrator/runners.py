@@ -5,6 +5,7 @@ worktree and returns {text, usd, tokens}. This module picks the runner by the
 assigned agent's model string:
 
   * `claude-*` (or unset) -> the Claude Code CLI (agents_live).
+  * `ollama/<model>` -> a local Ollama OpenAI-compatible endpoint.
   * anything else -> an OpenAI-compatible /chat/completions endpoint with
     function calling. That one runner covers OpenAI, OpenRouter, Groq, and a
     local Ollama server — you only change AGENT_TRACKER_OPENAI_BASE / _KEY.
@@ -41,17 +42,37 @@ def provider_of(model: str | None) -> str:
         return "claude"
     if model == "codex" or model.startswith("codex/"):
         return "codex"  # the Codex CLI (ChatGPT login), not the OpenAI API
+    if model.startswith("ollama/"):
+        return "ollama"
     return "openai"
 
 
 def provider_key(model: str | None, endpoint: dict | None = None) -> str:
     """Quota boundary: CLI provider, or host for OpenAI-compatible endpoints."""
     lane = provider_of(model)
-    if lane != "openai":
+    if lane in ("claude", "codex"):
         return lane
-    base = (endpoint or {}).get("base") or OPENAI_BASE
+    base = endpoint_base(model, (endpoint or {}).get("base"))
     host = urlparse(base).netloc.lower() or base.lower()
-    return f"openai:{host}"
+    return f"{lane}:{host}"
+
+
+def provider_model(model: str | None) -> str | None:
+    """Translate a roster model identifier to the provider's wire model."""
+    if provider_of(model) == "ollama":
+        from . import ollama_live
+        return ollama_live.split_model(model)
+    return model
+
+
+def endpoint_base(model: str | None, base: str | None = None) -> str:
+    """Use Ollama's local endpoint when its roster model has no explicit base."""
+    if base:
+        return base
+    if provider_of(model) == "ollama":
+        from . import ollama_live
+        return ollama_live.openai_base()
+    return OPENAI_BASE
 
 
 def key_env_for(agent_id: str) -> str:
@@ -83,6 +104,8 @@ def provider_capacity_failure(exc: BaseException) -> bool:
     for err in (exc, exc.__cause__, exc.__context__):
         if isinstance(err, urllib.error.HTTPError):
             return err.code in _CAPACITY_STATUS
+        if isinstance(err, (urllib.error.URLError, TimeoutError, ConnectionError)):
+            return True
     text = str(exc).lower()
     return any(marker in text for marker in (
         "out of extra usage", "usage limit", "session limit", "rate limit",
@@ -247,8 +270,21 @@ def run_planner(prompt: str, routing: dict | None = None, on_failover=None) -> s
                 "type": "array", "maxItems": 8,
                 "items": {"type": "object", "properties": {
                     "q": {"type": "string"}, "why": {"type": "string"},
-                    "suggest": {"type": "string"}},
-                    "required": ["q", "why", "suggest"],
+                    "suggest": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["text", "ui_template"]},
+                    "options": {
+                        "type": "array", "maxItems": 3,
+                        "items": {"type": "object", "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "description": {"type": "string"},
+                            "layout": {"type": "string", "enum": [
+                                "dashboard", "sidebar", "landing", "editorial",
+                                "cards", "workspace",
+                            ]}},
+                            "required": ["id", "name", "description", "layout"],
+                            "additionalProperties": False}}},
+                    "required": ["q", "why", "suggest", "kind", "options"],
                     "additionalProperties": False}}},
             "required": ["questions"], "additionalProperties": False,
         }
@@ -286,13 +322,14 @@ def run_planner(prompt: str, routing: dict | None = None, on_failover=None) -> s
             return codex_live.run_codex(
                 prompt, cwd=str(sandbox.ROOT), sandbox="read-only", model=route_model)
         ep = route.get("endpoint") or {}
-        base_url = ep.get("base") or OPENAI_BASE
+        base_url = endpoint_base(route_model, ep.get("base"))
         started = time.monotonic()
         data = _chat(
             route_model,
             [{"role": "system", "content": "Respond only with the requested JSON."},
              {"role": "user", "content": prompt}],
-            [], base_url, _resolve_key(route.get("agent_id") or "planner"))
+            [], base_url, None if provider_of(route_model) == "ollama"
+            else _resolve_key(route.get("agent_id") or "planner"))
         tokens = int((data.get("usage") or {}).get("total_tokens") or 0)
         local = "localhost" in base_url or "127.0.0.1" in base_url
         ppm = PRICE_PER_MTOK if ep.get("price") is None else float(ep["price"])
@@ -440,7 +477,7 @@ def _exec_tool(name: str, args: dict, worktree: Path,
 
 def _chat(model: str, messages: list[dict], tools: list[dict],
           base_url: str, key: str | None) -> dict:
-    payload = {"model": model, "messages": messages, "temperature": 0}
+    payload = {"model": provider_model(model), "messages": messages, "temperature": 0}
     if tools:                                   # some endpoints reject an empty tools[]
         payload["tools"] = tools
     body = json.dumps(payload).encode()
@@ -475,8 +512,8 @@ def _openai_agent(prompt: str, worktree: str, model: str, read_only: bool, max_t
                   acceptance: list[dict] | None = None,
                   ticket_id: str | None = None,
                   budget: dict | None = None) -> dict:
-    base_url = base or OPENAI_BASE          # per-agent endpoint, else the global default
-    key = _resolve_key(agent_id)
+    base_url = endpoint_base(model, base)   # per-agent endpoint, then provider default
+    key = None if provider_of(model) == "ollama" else _resolve_key(agent_id)
     wt = Path(worktree)
     tools = _tool_schema(read_only)
     messages = [

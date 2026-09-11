@@ -92,6 +92,57 @@ class Interview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty response"):
             planner.parse_questions("")
 
+    def test_ui_question_keeps_two_to_three_selectable_templates(self):
+        text = json.dumps([{
+            "q": "Which visual direction should the dashboard use?",
+            "why": "binds the layout before tickets are created",
+            "suggest": "ops-console",
+            "kind": "ui_template",
+            "options": [
+                {"id": "ops-console", "name": "Ops Console",
+                 "description": "Dense metrics above a live execution table.",
+                 "layout": "dashboard"},
+                {"id": "guided-workspace", "name": "Guided Workspace",
+                 "description": "A calm sidebar flow with one primary action.",
+                 "layout": "sidebar"},
+                {"id": "visual-cards", "name": "Visual Cards",
+                 "description": "Large status cards optimized for quick scanning.",
+                 "layout": "cards"},
+            ],
+        }])
+        question = planner.parse_questions(text)[0]
+        self.assertEqual(question["kind"], planner.UI_TEMPLATE_KIND)
+        self.assertEqual(question["suggest"], "ops-console")
+        self.assertEqual(len(question["options"]), 3)
+        self.assertEqual(question["options"][1]["layout"], "sidebar")
+
+    def test_malformed_ui_choice_cannot_bypass_the_human_gate(self):
+        text = json.dumps([{
+            "q": "Which UI?", "why": "layout", "suggest": "only",
+            "kind": "ui_template",
+            "options": [{"id": "only", "name": "Only",
+                         "description": "There is no real choice.", "layout": "cards"}],
+        }])
+        with self.assertRaisesRegex(ValueError, "2 or 3 options"):
+            planner.parse_questions(text)
+
+    def test_ui_only_interview_asks_for_no_other_decisions(self):
+        prompt = planner.interview_prompt("build a customer portal", 1, ui_only=True)
+        self.assertIn("user-facing visual UI", prompt)
+        self.assertIn("Do not ask any other questions", prompt)
+        self.assertIn("exactly 2 or 3", prompt)
+
+    def test_ui_selection_metadata_is_preserved_as_a_binding_decision(self):
+        answers = planner.normalize_answers([
+            {"q": "Which UI?", "a": "Ops Console — dense and live",
+             "kind": "ui_template", "option_id": "Ops Console"},
+            {"q": "Database?", "a": "  "},
+        ])
+        self.assertEqual(answers, [{
+            "q": "Which UI?", "a": "Ops Console — dense and live",
+            "kind": "ui_template", "option_id": "ops-console",
+        }])
+
     def test_interview_uses_the_injected_proposer(self):
         seen = {}
 

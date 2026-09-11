@@ -165,6 +165,43 @@ class PlannerSelectedProject(unittest.TestCase):
                       html)
 
 
+class UiTemplateGate(unittest.TestCase):
+    def test_both_prompt_forms_render_selectable_visual_examples(self):
+        html = server.INDEX_PATH.read_text(encoding="utf-8")
+        self.assertIn('id="ep-qs"', html)
+        self.assertIn('id="nt-qs"', html)
+        self.assertIn('class="ui-template-option"', html)
+        self.assertIn('type="radio"', html)
+        self.assertIn("ui_only:true", html)
+
+    def test_direct_ticket_keeps_and_audits_the_human_ui_choice(self):
+        conn = mock.MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = {"n": 4}
+        out = server.create_ticket(conn, {
+            "title": "Customer portal",
+            "goal": "Build the customer-facing dashboard",
+            "answers": [{
+                "q": "Which visual direction?",
+                "a": "Guided Workspace — sidebar with one primary action",
+                "kind": "ui_template",
+                "option_id": "guided-workspace",
+            }],
+        })
+        self.assertEqual(out["id"], "UI-4")
+        ticket_call = next(
+            call for call in cur.execute.call_args_list
+            if "insert into tickets" in call.args[0])
+        spec = __import__("json").loads(ticket_call.args[1][2])
+        self.assertEqual(spec["decisions"][0]["option_id"], "guided-workspace")
+        audit_call = next(
+            call for call in cur.execute.call_args_list
+            if "human.ui_template_selected" in call.args[0])
+        payload = __import__("json").loads(audit_call.args[1][1])
+        self.assertEqual(payload["option_id"], "guided-workspace")
+        conn.commit.assert_called_once_with()
+
+
 class PlannerProviderFailover(unittest.TestCase):
     def test_selected_backup_stays_active_for_later_planner_calls(self):
         conn = mock.MagicMock()

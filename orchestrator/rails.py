@@ -20,6 +20,9 @@ def spec_lint(ticket: dict) -> list[str]:
     spec = ticket["spec"]
     if not spec.get("goal"):
         problems.append("spec.goal is missing")
+    if spec.get("ui_review_pending"):
+        problems.append("UI review pending — record a visual direction or confirm "
+                        "no UI changes in the ticket")
     if not ticket["acceptance"]:
         problems.append("acceptance is empty — nothing machine-checkable to verify")
     for item in ticket["acceptance"]:

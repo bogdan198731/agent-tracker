@@ -39,7 +39,9 @@ class Dispatch(unittest.TestCase):
 
     def test_other_models_route_to_openai(self):
         self.assertEqual(runners.provider_of("gpt-4o"), "openai")
-        self.assertEqual(runners.provider_of("ollama/qwen2.5-coder"), "openai")
+
+    def test_ollama_models_use_the_openai_compatible_ollama_lane(self):
+        self.assertEqual(runners.provider_of("ollama/qwen2.5-coder"), "ollama")
 
     def test_openai_compatible_hosts_are_distinct_quota_boundaries(self):
         self.assertNotEqual(
@@ -75,6 +77,19 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(out, '[{"title":"x"}]')
         self.assertEqual(failovers[0]["role"], "planner")
         self.assertEqual(failovers[0]["to"]["agent_id"], "codex")
+
+    def test_planner_question_schema_carries_ui_template_options(self):
+        result = {"text": '{"questions":[]}', "tokens": 1, "usd": 0.0, "seconds": 0.1}
+        with mock.patch.dict(os.environ, {"AGENT_TRACKER_PLANNER_MODEL": ""}), \
+             mock.patch.object(runners.agents_live, "run_claude",
+                               return_value=result) as run:
+            runners.run_planner("produce clarifying questions for this UI")
+        schema = run.call_args.kwargs["json_schema"]
+        item = schema["properties"]["questions"]["items"]
+        self.assertEqual(item["properties"]["kind"]["enum"], ["text", "ui_template"])
+        options = item["properties"]["options"]
+        self.assertEqual(options["maxItems"], 3)
+        self.assertIn("layout", options["items"]["required"])
 
     def test_non_capacity_claude_failure_does_not_switch_provider(self):
         with mock.patch.dict(os.environ, {"AGENT_TRACKER_REVIEWER_MODEL": ""}), \
@@ -315,6 +330,11 @@ class CapacityDetection(unittest.TestCase):
                 raise RuntimeError("planner call failed") from inner
         except RuntimeError as exc:
             self.assertTrue(runners.provider_capacity_failure(exc))
+
+    def test_endpoint_outage_authorizes_another_provider(self):
+        import urllib.error
+        self.assertTrue(runners.provider_capacity_failure(
+            urllib.error.URLError(ConnectionRefusedError("offline"))))
 
     def test_build_output_containing_capacity_is_not_a_quota_signal(self):
         self.assertFalse(runners.provider_capacity_failure(

@@ -11,19 +11,29 @@
     --gray: #6b7280; --sky: #38bdf8; --indigo: #818cf8; --purple: #a78bfa;
     --cyan: #22d3ee; --amber: #f5b53f; --blue: #60a5fa; --teal: #2dd4bf;
     --green: #34d399; --red: #f87171; --orange: #fb923c;
+    --slate: #94a3b8; --lime: #a3e635;
+    --font-mono: "SF Mono", "Cascadia Code", Consolas, monospace;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0; background: var(--bg); color: var(--text);
     font: 14px/1.5 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   }
-  code, .mono { font-family: "SF Mono", "Cascadia Code", Consolas, monospace; }
+  code, .mono { font-family: var(--font-mono); }
   header {
     display: flex; align-items: center; gap: 16px; padding: 12px 18px;
     border-bottom: 1px solid var(--border); background: var(--panel);
-    position: sticky; top: 0; z-index: 5;
+    position: sticky; top: 0; z-index: 5; flex-wrap: wrap; row-gap: 8px;
   }
-  header h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: .2px; }
+  header h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: .2px; white-space: nowrap; }
+  header button { white-space: nowrap; }
+  #btn-run { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+  @media (max-width: 900px) { #btn-run { max-width: 170px; } }
+  @media (max-width: 560px) {
+    header { gap: 10px; padding: 10px 12px; }
+    header h1 span { display: none; }
+    #btn-run { max-width: 150px; }
+  }
   header h1 span { color: var(--muted); font-weight: 400; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green);
          box-shadow: 0 0 0 0 rgba(52,211,153,.5); animation: pulse 1.6s infinite; }
@@ -109,6 +119,40 @@
   .epq input { font-size: 12px; }
   .epq-skip { text-align: right; margin: -2px 0 8px; }
   .epq-skip a { font-size: 10.5px; color: var(--muted); }
+  .ui-template-list { display: grid; gap: 7px; margin: 5px 0 8px; }
+  .ui-template-option { display: block; cursor: pointer; position: relative; }
+  .ui-template-option > input { position: absolute; opacity: 0; pointer-events: none; }
+  .ui-template-body {
+    display: grid; grid-template-columns: 84px minmax(0,1fr); gap: 9px;
+    align-items: center; border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px; background: #131720; transition: border-color .12s, background .12s;
+  }
+  .ui-template-option:hover .ui-template-body { border-color: #4a3a6b; }
+  .ui-template-option > input:focus + .ui-template-body { outline: 2px solid var(--sky); }
+  .ui-template-option > input:checked + .ui-template-body {
+    border-color: var(--purple); background: #211c30;
+    box-shadow: 0 0 0 1px rgba(167,139,250,.2);
+  }
+  .ui-template-copy b { display: block; color: var(--text); font-size: 11.5px; }
+  .ui-template-copy span { display: block; color: var(--muted); font-size: 10.5px;
+                           line-height: 1.35; margin-top: 2px; }
+  .ui-preview {
+    height: 52px; padding: 5px; border: 1px solid #30384a; border-radius: 5px;
+    background: #0d1016; display: grid; gap: 3px; overflow: hidden;
+  }
+  .ui-preview i { display: block; border-radius: 2px; background: #36405a; min-width: 0; }
+  .ui-preview.dashboard { grid-template: 9px 1fr 1fr / repeat(3,1fr); }
+  .ui-preview.dashboard i:first-child { grid-column: 1 / 4; background: #65568c; }
+  .ui-preview.sidebar { grid-template: 9px repeat(2,1fr) / 18px 1fr 1fr; }
+  .ui-preview.sidebar i:first-child { grid-row: 1 / 4; background: #65568c; }
+  .ui-preview.landing { grid-template: 1.5fr 1fr / repeat(3,1fr); }
+  .ui-preview.landing i:first-child { grid-column: 1 / 4; background: #65568c; }
+  .ui-preview.editorial { grid-template: 8px 1fr 1fr / 2fr 1fr; }
+  .ui-preview.editorial i:first-child { grid-column: 1 / 3; background: #65568c; }
+  .ui-preview.cards { grid-template: repeat(2,1fr) / repeat(3,1fr); }
+  .ui-preview.cards i:nth-child(2), .ui-preview.cards i:nth-child(5) { background: #65568c; }
+  .ui-preview.workspace { grid-template: 8px 1fr / 14px 1fr 22px; }
+  .ui-preview.workspace i:first-child { grid-column: 1 / 4; background: #65568c; }
 
   .epicbtn { font-size: 11px; padding: 2px 10px; width: 100%;
              background: #2a2340; border-color: #4a3a6b; color: var(--purple); }
@@ -162,13 +206,14 @@
   .ev .k { color: var(--text); }
   .ev .k.b { color: var(--red); } .ev .k.kb { color: var(--teal); }
   .ev .k.bid { color: var(--purple); } .ev .k.human { color: var(--amber); }
+  .ev .k.dim { color: var(--muted); }
   .ev.fresh { animation: flash 1s ease-out; }
   @keyframes flash { from { background: rgba(110,168,254,.16); } to { background: transparent; } }
-  .agent { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 12px; }
-  .agent .nm { flex: 0 0 66px; font-weight: 600; }
-  .agent .bar { flex: 1; height: 6px; background: #10141c; border-radius: 4px; overflow: hidden; position: relative; }
-  .agent .bar i { position: absolute; top: 0; left: 0; bottom: 0; background: var(--green); border-radius: 4px; }
-  .agent .rp { flex: 0 0 auto; color: var(--muted); width: 34px; text-align: right; }
+  .agent-row { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 12px; }
+  .agent-row .nm { flex: 0 0 66px; font-weight: 600; }
+  .agent-row .bar { flex: 1; height: 6px; background: #10141c; border-radius: 4px; overflow: hidden; position: relative; }
+  .agent-row .bar i { position: absolute; top: 0; left: 0; bottom: 0; background: var(--green); border-radius: 4px; }
+  .agent-row .rp { flex: 0 0 auto; color: var(--muted); width: 34px; text-align: right; }
   .empty { color: var(--faint); font-size: 12px; font-style: italic; }
   form input, form textarea, form select {
     width: 100%; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
@@ -206,7 +251,7 @@
   .modal-x:hover { color: var(--text); background: transparent; }
   .modal h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted);
               margin: 16px 0 8px; font-weight: 600; }
-  .mhead { display: flex; align-items: center; gap: 10px; }
+  .mhead { display: flex; align-items: center; gap: 10px; padding-right: 36px; }  /* clear the × */
   .mid { font-size: 15px; font-weight: 600; }
   .mstate { font-size: 11px; padding: 2px 9px; border-radius: 20px; background: var(--panel2);
             border: 1px solid var(--border); color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
@@ -285,7 +330,8 @@
       <h2>New task</h2>
       <form onsubmit="return false">
         <input id="nt-title" placeholder="Title" maxlength="80">
-        <textarea id="nt-goal" placeholder="Goal — what does done look like?"></textarea>
+        <textarea id="nt-goal" placeholder="Goal — what does done look like?" oninput="resetNtQs()"></textarea>
+        <div id="nt-qs"></div>
         <input id="nt-files" placeholder="Files, comma-separated (optional)">
         <div class="pickrow">
           <input id="nt-repo" placeholder="Target folder for a live run — git repo or any folder (optional)">
@@ -309,7 +355,8 @@
           </select>
           <label class="chk"><input type="checkbox" id="nt-irr"> irreversible</label>
         </div>
-        <button class="primary" onclick="createTask()">Create task</button>
+        <button class="primary" id="nt-create-btn" onclick="createTask()">Create task</button>
+        <button onclick="createTask(true)" title="Save without calling the planner. Any pending UI decision must be recorded before execution.">Save draft for later</button>
         <div class="msg" id="nt-msg"></div>
       </form>
     </div>
@@ -333,6 +380,8 @@
           <option value="claude-sonnet-5"></option>
           <option value="claude-haiku-4-5-20251001"></option>
           <option value="gpt-4o"></option>
+          <option value="ollama/gpt-oss:20b"></option>
+          <option value="ollama/qwen3-coder"></option>
           <option value="ollama/qwen2.5-coder"></option>
         </datalist>
         <input id="ag-base" placeholder="Endpoint URL (blank for Claude/Codex CLI)" list="ag-bases">
@@ -348,6 +397,8 @@
           <label class="fld">hard $<input id="ag-hard" type="number" step="0.01" min="0" value="0.15"></label>
         </div>
         <button class="primary" onclick="addAgent()">Register agent</button>
+        <button id="ag-ollama" onclick="addOllama()"
+          title="Detect Ollama on this machine and register an installed coding model">Detect Ollama</button>
         <div class="msg" id="ag-msg"></div>
       </form>
     </div>
@@ -367,9 +418,9 @@
 
 <script>
 const STATES = [
-  ["draft","var(--gray)"],["ready","var(--sky)"],["queued","var(--indigo)"],
+  ["draft","var(--slate)"],["ready","var(--sky)"],["queued","var(--indigo)"],
   ["in_progress","var(--purple)"],["verifying","var(--cyan)"],["in_review","var(--teal)"],
-  ["approved","var(--blue)"],["merging","var(--green)"],["done","var(--green)"],
+  ["approved","var(--blue)"],["merging","var(--lime)"],["done","var(--green)"],
 ];
 const ATTN = [["blocked","var(--red)"],["escalated","var(--orange)"],["abandoned","var(--gray)"]];
 const AGENTY = new Set(["in_progress","verifying","in_review"]);
@@ -382,109 +433,143 @@ async function api(path, method="GET"){
   return r.json().catch(()=>({ok:false, error:"HTTP "+r.status}));
 }
 
-const esc = s => (s==null?"":String(s)).replace(/[&<>]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
-function label(s){ return s.replace(/_/g," "); }
+const esc = s => (s==null?"":String(s)).replace(/[&<>"']/g,
+  c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const attr = esc;
+// Browsers entity-decode an inline handler attribute before running it, so a value
+// passed as a JS argument there must be a JSON string literal, then HTML-escaped.
+const jsArg = v => esc(JSON.stringify(v==null?"":String(v)));
+function label(s){ return String(s).replace(/_/g," "); }
+
+// Rewriting innerHTML on every poll destroys text selection, hover and open
+// <details> inside a region; touch the DOM only when the markup changed.
+const lastHTML = new WeakMap();
+function setHTML(el, html){
+  if(lastHTML.get(el) === html) return false;
+  el.innerHTML = html; lastHTML.set(el, html);
+  return true;
+}
 
 function render(d){
   // stats
   const t = d.tickets||[]; const byState = {};
   for(const tk of t){ (byState[tk.state]=byState[tk.state]||[]).push(tk); }
   const inflight = t.filter(x=>["queued","in_progress","verifying","in_review","approved","merging"].includes(x.state)).length;
-  $("#stats").innerHTML = [
+  setHTML($("#stats"), [
     ["tickets", t.length], ["in flight", inflight],
     ["done", (byState.done||[]).length], ["escalated", (byState.escalated||[]).length],
-    ["spend", "$"+(d.spend_total||0).toFixed(2)], ["events", d.counts?.events||0],
-  ].map(([l,n])=>`<div class="stat"><div class="n">${n}</div><div class="l">${l}</div></div>`).join("");
+    ["spend", "$"+(+d.spend_total||0).toFixed(2)], ["events", d.counts?.events||0],
+  ].map(([l,n])=>`<div class="stat"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`).join(""));
 
   // epics strip — plan progress + one-click fleet build
-  $("#epics").innerHTML = (d.epics||[]).map(ep=>{
+  setHTML($("#epics"), (d.epics||[]).map(ep=>{
     const pct = ep.total ? Math.round(ep.done/ep.total*100) : 0;
     const building = (d.building||[]).some(b=>b.startsWith(ep.id+"-"));
     const label = building ? "building…" : (ep.open ? "build epic live" : "all children done");
-    return `<div class="epic" onclick="openEpic('${ep.id}')" title="Show the dependency graph">
+    return `<div class="epic" onclick="openEpic(${jsArg(ep.id)})" title="Show the dependency graph">
       <div class="eh"><span class="eid">${esc(ep.id)}</span>
         <span class="eg" title="${esc(ep.goal||"")}">${esc(ep.goal||ep.title||"")}</span>
-        <span class="ep-n">${ep.done}/${ep.total} done</span></div>
+        <span class="ep-n">${esc(ep.done)}/${esc(ep.total)} done</span></div>
       <div class="ebar"><i style="width:${pct}%"></i></div>
-      <button class="epicbtn" onclick="event.stopPropagation();buildEpic('${ep.id}')" ${building||!ep.open?"disabled":""}
+      <button class="epicbtn" onclick="event.stopPropagation();buildEpic(${jsArg(ep.id)})" ${building||!ep.open?"disabled":""}
         title="Run real agents on every unfinished child — independent ones build in parallel">${label}</button>
     </div>`;
-  }).join("");
+  }).join(""));
 
   // board
   const cols = STATES.concat(ATTN);
-  $("#board").innerHTML = cols.map(([s,c])=>{
+  setHTML($("#board"), cols.map(([s,c])=>{
     const items = (byState[s]||[]);
     const attn = ["blocked","escalated","abandoned"].includes(s);
     const cards = items.map(tk=>{
       const moved = prev[tk.id] && prev[tk.id]!==tk.state ? " moved":"";
       const bld = (d.building||[]).includes(tk.id) ? " building":"";
-      const asg = tk.assignee ? `<span class="badge agent">${tk.assignee}</span>`:"";
+      const asg = tk.assignee ? `<span class="badge agent">${esc(tk.assignee)}</span>`:"";
       const pin = tk.pinned && !tk.assignee ? `<span class="badge agent" title="pinned by human — outranks the auction">&rarr; ${esc(tk.pinned)}</span>`:"";
-      const att = tk.attempt && +tk.attempt>1 ? `<span class="badge">try ${tk.attempt}</span>`:"";
-      const diff = tk.difficulty ? `<span class="badge">${tk.difficulty}</span>`:"";
+      const att = tk.attempt && +tk.attempt>1 ? `<span class="badge">try ${esc(tk.attempt)}</span>`:"";
+      const diff = tk.difficulty ? `<span class="badge">${esc(tk.difficulty)}</span>`:"";
       const par = tk.parent_id ? `<span class="badge">${esc(tk.parent_id)}</span>`:"";
-      const res = s==="escalated" ? `<button class="resolve" onclick="event.stopPropagation();resolve('${tk.id}')">resolve as human</button>`:"";
-      const live = (s==="draft"||s==="ready") ? `<button class="livebtn" onclick="event.stopPropagation();buildLive('${tk.id}')" title="Run a real agent build in this ticket's folder — uses your model budget">build live</button>`:"";
-      return `<div class="card${moved}${bld}" style="border-left-color:${c}" onclick="openTicket('${tk.id}')">
-        <div class="id">${tk.id}</div><div class="t">${esc(tk.title||"")}</div>
+      const res = s==="escalated" ? `<button class="resolve" onclick="event.stopPropagation();resolve(${jsArg(tk.id)})">resolve as human</button>`:"";
+      const live = (s==="draft"||s==="ready") ? `<button class="livebtn" onclick="event.stopPropagation();buildLive(${jsArg(tk.id)})" title="Run a real agent build in this ticket's folder — uses your model budget">build live</button>`:"";
+      return `<div class="card${moved}${bld}" style="border-left-color:${c}" onclick="openTicket(${jsArg(tk.id)})">
+        <div class="id">${esc(tk.id)}</div><div class="t">${esc(tk.title||"")}</div>
         <div class="meta">${asg}${pin}${att}${diff}${par}</div>${res}${live}</div>`;
     }).join("") || `<div class="empty">—</div>`;
     return `<div class="col${attn?" attn":""}">
       <div class="col-h"><span class="swatch" style="background:${c}"></span>${label(s)}
         <span class="cnt">${items.length}</span></div>${cards}</div>`;
-  }).join("");
+  }).join(""));
   prev = Object.fromEntries(t.map(x=>[x.id,x.state]));
 
   // events
   const evs = d.events||[];
-  $("#feed").innerHTML = evs.map(e=>{
+  setHTML($("#feed"), evs.map(e=>{
     const fresh = e.seq>prevSeq ? " fresh":"";
-    let kc = ""; if(e.kind.startsWith("budget"))kc="b"; else if(e.kind.startsWith("kb"))kc="kb";
-    else if(e.kind.startsWith("bid")||e.kind==="provider.failover")kc="bid"; else if(e.kind.startsWith("human"))kc="human";
-    let detail = e.kind;
-    if(e.kind==="ticket.state_changed" && e.payload) detail = `${e.payload.from} -> ${e.payload.to}`;
-    else if(e.kind==="bid.awarded" && e.payload) detail = `awarded ${e.payload.winner} ($${e.payload.bid})`;
-    else if(e.kind==="provider.failover" && e.payload) detail =
+    const kind = String(e.kind);
+    let kc = ""; if(kind==="budget.exhausted")kc="b"; else if(kind.startsWith("budget"))kc="dim";
+    else if(kind.startsWith("kb"))kc="kb";
+    else if(kind.startsWith("bid")||kind==="provider.failover")kc="bid"; else if(kind.startsWith("human"))kc="human";
+    let detail = kind;
+    if(kind==="ticket.state_changed" && e.payload) detail = `${e.payload.from} -> ${e.payload.to}`;
+    else if(kind==="bid.awarded" && e.payload) detail = `awarded ${e.payload.winner} ($${e.payload.bid})`;
+    else if(kind==="provider.failover" && e.payload) detail =
       `${e.payload.role||"agent"} failover: ${e.payload.from?.provider||"?"} -> ${e.payload.to?.provider||"?"}`;
-    return `<div class="ev${fresh}"><span class="time">${e.t}</span>
-      <span class="tk">${e.ticket_id||""}</span><span class="k ${kc}">${detail}</span></div>`;
-  }).join("") || `<div class="empty">no events yet — load a demo</div>`;
+    return `<div class="ev${fresh}"><span class="time">${esc(e.t)}</span>
+      <span class="tk">${esc(e.ticket_id||"")}</span><span class="k ${kc}">${esc(detail)}</span></div>`;
+  }).join("") || `<div class="empty">no events yet — load a demo</div>`);
   if(evs.length) prevSeq = evs[0].seq;
 
   // agents (admin roster + live reputation bars + calibration)
-  $("#agents").innerHTML = (d.agents||[]).map(a=>{
+  setHTML($("#agents"), (d.agents||[]).map(a=>{
     const rep = +a.rep || 1; const pct = Math.max(6, Math.min(100, 100/rep));
     const col = rep<=1.15 ? "var(--green)" : rep<=2 ? "var(--amber)" : "var(--red)";
     const tc = a.true_cost||{};
     const cal = a.cal||{};
-    const ch = (a.model==="codex" || (a.model||"").startsWith("codex/")) ? d.health?.codex : null;
+    const isCodex = a.model==="codex" || (a.model||"").startsWith("codex/");
+    const isOllama = (a.model||"").startsWith("ollama/");
+    const ch = isCodex ? d.health?.codex : (isOllama ? d.health?.ollama : null);
+    const healthName = isCodex ? "Codex CLI" : "Ollama";
     let tip = (a.model||"") + (a.base ? " @ "+a.base : "");
-    if(ch) tip += `\nCodex CLI: ${ch.ok?"ready":"unavailable"}`
+    if(ch) tip += `\n${healthName}: ${ch.ok?"ready":"unavailable"}`
       + (ch.version?` · ${ch.version}`:"") + (ch.error?` · ${ch.error}`:"");
     if(tc.easy!=null) tip += `\ncost profile: easy $${tc.easy} · med $${tc.medium} · hard $${tc.hard}`;
     if(cal.status==="done") tip += `\ncalibrated ${cal.at}: ${cal.passed?"PASSED":"FAILED"} · $${cal.usd} · ${cal.tokens} tok · ${cal.seconds}s`;
     else if(cal.status==="error") tip += `\ncalibration failed: ${cal.error||""}`;
     const calBtn = cal.status==="running"
       ? `<span class="calspin" title="benchmark running against this agent's endpoint">cal…</span>`
-      : `<button class="calbtn" onclick="calAgent('${a.id}')"
+      : `<button class="calbtn" onclick="calAgent(${jsArg(a.id)})"
            title="Benchmark this agent: one real build against its endpoint seeds its cost profile">cal</button>`;
     const mark = cal.status==="done" ? (cal.passed?` <span class="calok" title="calibration passed">✓</span>`
                                                   :` <span class="calbad" title="calibration failed">✗</span>`) : "";
-    const healthMark = ch ? (ch.ok ? ` <span class="calok" title="Codex CLI ready">●</span>`
-                                         : ` <span class="calbad" title="${esc(ch.error||'Codex CLI unavailable')}">●</span>`) : "";
-    return `<div class="agent"><span class="nm" title="${esc(tip)}">${a.id}${mark}${healthMark}</span>
+    const healthMark = ch ? (ch.ok ? ` <span class="calok" title="${healthName} ready">●</span>`
+                                         : ` <span class="calbad" title="${esc(ch.error||healthName+' unavailable')}">●</span>`) : "";
+    return `<div class="agent-row"><span class="nm" title="${esc(tip)}">${esc(a.id)}${mark}${healthMark}</span>
       <span class="bar"><i style="width:${pct}%;background:${col}"></i></span>
       <span class="rp">${rep.toFixed(2)}</span>${calBtn}
-      <button class="xbtn" onclick="delAgent('${a.id}')" aria-label="remove ${a.id}">&times;</button></div>`;
-  }).join("") || `<div class="empty">no agents — add one below</div>`;
+      <button class="xbtn" onclick="delAgent(${jsArg(a.id)})" aria-label="remove ${esc(a.id)}">&times;</button></div>`;
+  }).join("") || `<div class="empty">no agents — add one below</div>`);
+
+  const oh = d.health?.ollama;
+  const ob = $("#ag-ollama");
+  if(ob && oh){
+    ob.disabled = !oh.ok;
+    ob.textContent = oh.ok ? `Add Ollama (${oh.model})` : "Ollama unavailable";
+    ob.title = oh.ok ? `Register ${oh.model} at ${oh.base_url}` : (oh.error||"Ollama unavailable");
+    for(const model of (oh.models||[])){
+      const value = "ollama/"+model;
+      if(![...$("#ag-models").options].some(o=>o.value===value)){
+        const option = document.createElement("option"); option.value=value;
+        $("#ag-models").appendChild(option);
+      }
+    }
+  }
 
   if(document.activeElement !== $("#mkt")) $("#mkt").checked = !!d.market;
 
   // human queue
-  $("#hq").innerHTML = (d.human_queue||[]).map(h=>
-    `<div class="ev"><span class="tk">${h.id}</span><span class="k">${h.title||""}</span></div>`
-  ).join("") || `<div class="empty">nothing waiting</div>`;
+  setHTML($("#hq"), (d.human_queue||[]).map(h=>
+    `<div class="ev"><span class="tk">${esc(h.id)}</span><span class="k">${esc(h.title||"")}</span></div>`
+  ).join("") || `<div class="empty">nothing waiting</div>`);
 
   $("#btn-run").disabled = d.running;
   $("#btn-run").textContent = d.running ? (d.running_label && d.running_label!=="run" ? d.running_label+"…" : "Running…") : "Run";
@@ -493,14 +578,14 @@ function render(d){
 }
 
 function renderCosts(a){
-  if(!a || !a.totals || !a.totals.usd){ $("#costs").innerHTML = `<div class="empty">no spend recorded yet</div>`; return; }
+  if(!a || !a.totals || !a.totals.usd){ setHTML($("#costs"), `<div class="empty">no spend recorded yet</div>`); return; }
   const t = a.totals;
   const tot = `<div class="ctot">
     <span>total <b>$${t.usd.toFixed(2)}</b></span>
     <span>shipped <b>${t.done}</b></span>
     ${t.per_shipped!=null?`<span>$/shipped <b>$${t.per_shipped.toFixed(2)}</b></span>`:""}
     ${t.escalated?`<span>escalated <b>${t.escalated}</b></span>`:""}</div>`;
-  const roleColor = { builder:"var(--purple)", reviewer:"var(--teal)" };
+  const roleColor = { builder:"var(--purple)", reviewer:"var(--teal)", recovery:"var(--amber)" };
   const rTot = (a.by_role||[]).reduce((s,r)=>s+r.usd,0) || 1;
   const split = (a.by_role||[]).length<2 ? "" : `<div class="csplit">
       ${a.by_role.map(r=>`<i style="width:${r.usd/rTot*100}%;background:${roleColor[r.role]||"var(--gray)"}"></i>`).join("")}
@@ -510,17 +595,17 @@ function renderCosts(a){
   const agents = (a.agents||[]).map(x=>`<div class="crow">
       <span class="nm" title="${esc(x.agent)}">${esc(x.agent)}</span>
       <span class="bar"><i style="width:${Math.max(3,x.usd/maxA*100)}%"></i></span>
-      <span class="val">$${x.usd.toFixed(2)} · ${x.shipped}/${x.worked} shipped${x.per_shipped!=null?" · $"+x.per_shipped.toFixed(2)+"/ship":""}</span>
+      <span class="val">$${x.usd.toFixed(2)} · ${esc(x.shipped)}/${esc(x.worked)} shipped${x.per_shipped!=null?" · $"+x.per_shipped.toFixed(2)+"/ship":""}</span>
     </div>`).join("");
   const maxT = Math.max(1e-9, ...(a.top_tickets||[]).map(x=>x.usd));
-  const top = (a.top_tickets||[]).map(x=>`<div class="crow tk" onclick="openTicket('${esc(x.id)}')">
+  const top = (a.top_tickets||[]).map(x=>`<div class="crow tk" onclick="openTicket(${jsArg(x.id)})">
       <span class="nm">${esc(x.id)}</span>
       <span class="bar"><i style="width:${Math.max(3,x.usd/maxT*100)}%;background:${x.state==='escalated'?'var(--orange)':x.state==='done'?'var(--green)':'var(--sky)'}"></i></span>
-      <span class="val">$${x.usd.toFixed(2)} · ${x.attempts} att · ${esc(label(x.state))}</span>
+      <span class="val">$${x.usd.toFixed(2)} · ${esc(x.attempts)} att · ${esc(label(x.state))}</span>
     </div>`).join("");
-  $("#costs").innerHTML = tot + split
+  setHTML($("#costs"), tot + split
     + (agents?`<h4>spend by agent (builder role)</h4>${agents}`:"")
-    + (top?`<h4>spendiest tickets</h4>${top}`:"");
+    + (top?`<h4>spendiest tickets</h4>${top}`:""));
 }
 
 let pollN = 0;
@@ -546,21 +631,25 @@ async function tickPoll(){
                        if(openEpicId) renderEpicGraph(d); }catch(e){} }
 }
 
+// A hidden (display:none) element ignores scrollTop writes and keeps its old offset,
+// so the dialog is reset to the top only once it is showing.
 window.openTicket = async id => {
   openDetailId = id; openEpicId = null;
   renderDetail(await api("/api/ticket/detail?id="+encodeURIComponent(id)), false);
   $("#modal").classList.add("show");
+  $("#modal").scrollTop = 0;
 };
 window.openEpic = async id => {
   openEpicId = id; openDetailId = null;
   renderEpicGraph(await api("/api/epic/detail?id="+encodeURIComponent(id)));
   $("#modal").classList.add("show");
+  $("#modal").scrollTop = 0;
 };
 window.closeTicket = () => { openDetailId = null; openEpicId = null; $("#modal").classList.remove("show"); };
 document.addEventListener("keydown", e => { if(e.key==="Escape") closeTicket(); });
 
 function renderDetail(d, preserveScroll=true){
-  if(!d || d.error){ $("#modal-body").innerHTML = `<div class="empty">${esc((d&&d.error)||"error")}</div>`; return; }
+  if(!d || d.error){ setHTML($("#modal-body"), `<div class="empty">${esc((d&&d.error)||"error")}</div>`); return; }
   const modal = $("#modal");
   const keepModalScroll = preserveScroll ? modal.scrollTop : 0;
   const oldTimeline = document.querySelector("#modal-body .mtl");
@@ -593,8 +682,8 @@ function renderDetail(d, preserveScroll=true){
   const timeline = (d.events||[]).map(e=>{
     let det = e.kind;
     if(e.kind==="ticket.state_changed" && e.payload)
-      det = `${e.payload.from} → ${e.payload.to}` + (e.payload.note?` — ${esc(e.payload.note)}`:"");
-    else if(e.kind==="bid.awarded" && e.payload) det = `auction → ${esc(e.payload.winner)} ($${e.payload.bid})`;
+      det = `${e.payload.from} → ${e.payload.to}` + (e.payload.note?` — ${e.payload.note}`:"");
+    else if(e.kind==="bid.awarded" && e.payload) det = `auction → ${e.payload.winner} ($${e.payload.bid})`;
     return `<div class="tl"><span class="time">${esc(e.t)}</span><span class="k">${esc(det)}</span><span class="ac">${esc(e.actor)}</span></div>`;
   }).join("") || `<div class="empty">—</div>`;
 
@@ -613,6 +702,9 @@ function renderDetail(d, preserveScroll=true){
     <h3>${t.state==="escalated" ? "Human gate — fix it, then re-queue or abandon" : "Edit spec (pre-flight)"}</h3>
     <form onsubmit="return false" class="gate">
       <textarea id="ed-goal">${esc(sp.goal||"")}</textarea>
+      ${sp.ui_review_pending ? `<label class="fld">UI review pending — required before execution
+        <textarea id="ed-ui-direction" placeholder="Describe the layout and style, or enter: No visual UI changes"></textarea>
+      </label>` : ""}
       <input id="ed-files" value="${esc((sp.files||[]).join(", "))}" placeholder="files, comma-separated">
       <div class="row3">
         <label class="fld">difficulty<select id="ed-diff">
@@ -630,18 +722,19 @@ function renderDetail(d, preserveScroll=true){
       </label>
       ${t.state==="escalated"
         ? `<div class="row">
-             <button class="primary" onclick="saveTicket('${esc(t.id)}',true)">Save &amp; re-queue</button>
-             <button class="danger" onclick="abandonTicket('${esc(t.id)}')">Abandon</button></div>`
-        : `<button class="primary" onclick="saveTicket('${esc(t.id)}',false)">Save changes</button>`}
+             <button class="primary" onclick="saveTicket(${jsArg(t.id)},true)">Save &amp; re-queue</button>
+             <button class="danger" onclick="abandonTicket(${jsArg(t.id)})">Abandon</button></div>`
+        : `<button class="primary" onclick="saveTicket(${jsArg(t.id)},false)">Save changes</button>`}
       <div class="msg" id="ed-msg"></div>
     </form>`;
 
-  $("#modal-body").innerHTML = `
+  const html = `
     <div class="mhead"><span class="mid">${esc(t.id)}</span>
-      <span class="mstate">${esc(label(t.state))}</span>${d.building?`<span class="mstate" style="color:var(--purple)">building…</span>`:""}${["in_progress","verifying","in_review","blocked"].includes(t.state)?`<button class="danger" style="margin-left:auto" onclick="stopTicket('${esc(t.id)}')" title="Stop the agent working on this ticket. The sandbox is preserved as-is and the ticket goes to the human queue.">⏹ stop</button>`:""}</div>
+      <span class="mstate">${esc(label(t.state))}</span>${d.building?`<span class="mstate" style="color:var(--purple)">building…</span>`:""}${["in_progress","verifying","in_review","blocked"].includes(t.state)?`<button class="danger" style="margin-left:auto" onclick="stopTicket(${jsArg(t.id)})" title="Stop the agent working on this ticket. The sandbox is preserved as-is and the ticket goes to the human queue.">⏹ stop</button>`:""}</div>
     <div class="mtitle">${esc(t.title||"")}</div>
     <div class="mrow">${meta.map(m=>`<span class="mstate">${m}</span>`).join(" ")}</div>
     <div class="mrow"><b>goal</b>${esc(sp.goal||"")}</div>
+    ${(sp.decisions||[]).map(decision=>`<div class="mrow"><b>${esc(decision.q)}</b>${esc(decision.a)}</div>`).join("")}
     ${t.parent_id?`<div class="mrow"><b>epic</b><code>${esc(t.parent_id)}</code></div>`:""}
     ${(((t.links||{}).blocked_by)||[]).length?`<div class="mrow"><b>blocked by</b>${(t.links.blocked_by).map(x=>`<code>${esc(x)}</code>`).join(" ")}</div>`:""}
     ${sp.repo?`<div class="mrow"><b>folder</b><code>${esc(sp.repo)}</code></div>`:""}
@@ -654,6 +747,10 @@ function renderDetail(d, preserveScroll=true){
     <h3>Timeline</h3><div class="mtl">${timeline}</div>
     <h3>Transcripts</h3>${transcripts}
     ${kb?`<h3>Learned</h3><div class="mrow">${kb}</div>`:""}`;
+  // An unchanged poll keeps selection, scroll and open sections exactly as they are;
+  // opening a ticket (preserveScroll=false) always renders.
+  if(preserveScroll && lastHTML.get($("#modal-body")) === html) return;
+  $("#modal-body").innerHTML = html; lastHTML.set($("#modal-body"), html);
   document.querySelectorAll("#modal-body details").forEach(x=>{
     const state = detailState.get(x.querySelector("summary").textContent);
     if(state?.open) x.open = true;
@@ -676,7 +773,7 @@ function renderDetail(d, preserveScroll=true){
   modal.scrollTop = keepModalScroll;
 }
 function renderEpicGraph(d){
-  if(!d || d.error){ $("#modal-body").innerHTML = `<div class="empty">${esc((d&&d.error)||"error")}</div>`; return; }
+  if(!d || d.error){ setHTML($("#modal-body"), `<div class="empty">${esc((d&&d.error)||"error")}</div>`); return; }
   const prevDag = document.querySelector("#modal-body .dag");
   const keepScroll = prevDag ? prevDag.scrollLeft : 0;   // poll re-render must not reset it
   const kids = d.children||[], byId = {};
@@ -710,7 +807,7 @@ function renderEpicGraph(d){
     const p=pos[k.id], c=SCOLOR[k.state]||"var(--gray)";
     const bld=(d.building||[]).includes(k.id)?" bld":"";
     const files=(k.files||[]).join(", ");
-    return `<g class="node${bld}" onclick="openTicket('${k.id}')">
+    return `<g class="node${bld}" onclick="openTicket(${jsArg(k.id)})">
       <title>${esc(k.goal||k.title||"")}${files?"\nfiles: "+esc(files):""}</title>
       <rect x="${p.x}" y="${p.y}" width="${NW}" height="${NH}" rx="8"
         fill="var(--panel2)" stroke="${c}" stroke-width="1.8"/>
@@ -721,7 +818,7 @@ function renderEpicGraph(d){
   }).join("");
   const decisions = (d.epic.decisions||[]).map(x=>
     `<div class="tl"><span class="k">${esc(x.q)}</span><span class="ac">${esc(x.a)}</span></div>`).join("");
-  $("#modal-body").innerHTML = `
+  if(!setHTML($("#modal-body"), `
     <div class="mhead"><span class="mid">${esc(d.epic.id)}</span>
       <span class="mstate">dependency graph</span></div>
     <div class="mtitle">${esc(d.epic.goal||"")}</div>
@@ -731,30 +828,123 @@ function renderEpicGraph(d){
         <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/></marker></defs>
       ${edges}${nodes}
     </svg></div>
-    <div class="mrow" style="margin-top:8px"><b>legend</b>arrows point from a dependency to the ticket it unblocks — click a node for details</div>`;
+    <div class="mrow" style="margin-top:8px"><b>legend</b>arrows point from a dependency to the ticket it unblocks — click a node for details</div>`)) return;
   const dag = document.querySelector("#modal-body .dag");
   if(dag) dag.scrollLeft = keepScroll;
 }
-window.createTask = async () => {
+let epQs = null, ntQs = null; // null = the planner has not inspected this prompt
+let ntBusy = false, ntGoalVersion = 0, ntInterview = null;
+const UI_LAYOUTS = new Set(["dashboard","sidebar","landing","editorial","cards","workspace"]);
+
+function renderQuestionSet(qs, targetId, prefix, clearFn){
+  const preview = layout => `<span class="ui-preview ${UI_LAYOUTS.has(layout)?layout:"cards"}"
+    aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>`;
+  document.getElementById(targetId).innerHTML = qs.map((q,i)=>{
+    if(q.kind==="ui_template" && (q.options||[]).length){
+      const suggested = String(q.suggest||"").toLowerCase();
+      const hasSuggested = q.options.some(o=>String(o.id||"").toLowerCase()===suggested);
+      const options = q.options.map((o,oi)=>{
+        const chosen = hasSuggested ? String(o.id||"").toLowerCase()===suggested : oi===0;
+        const answer = `${o.name} — ${o.description}`;
+        return `<label class="ui-template-option">
+          <input type="radio" name="${prefix}-q-${i}" value="${attr(answer)}"
+            data-option-id="${attr(o.id||"")}" ${chosen?"checked":""}>
+          <span class="ui-template-body">${preview(o.layout)}
+            <span class="ui-template-copy"><b>${esc(o.name)}</b><span>${esc(o.description)}</span></span>
+          </span>
+        </label>`;
+      }).join("");
+      return `<div class="epq">
+        <div class="epq-q">${esc(q.q)}</div>
+        ${q.why?`<div class="epq-why">${esc(q.why)}</div>`:""}
+        <div class="ui-template-list" role="radiogroup" aria-label="${attr(q.q)}">${options}</div>
+      </div>`;
+    }
+    return `<div class="epq">
+      <div class="epq-q">${esc(q.q)}</div>
+      ${q.why?`<div class="epq-why">${esc(q.why)}</div>`:""}
+      <input id="${prefix}-q-${i}" value="${attr(q.suggest||"")}"
+        placeholder="your answer (blank = let the planner decide)">
+    </div>`;
+  }).join("") + `<div class="epq-skip"><a href="#" onclick="${clearFn}();return false">clear questions</a></div>`;
+}
+
+function collectQuestionAnswers(qs, prefix){
+  return (qs||[]).map((q,i)=>{
+    if(q.kind==="ui_template"){
+      const selected = document.querySelector(`input[name="${prefix}-q-${i}"]:checked`);
+      return {q:q.q, a:selected?.value||"", kind:"ui_template",
+              option_id:selected?.dataset.optionId||""};
+    }
+    return {q:q.q, a:document.getElementById(`${prefix}-q-${i}`)?.value.trim()||""};
+  });
+}
+
+window.createTask = async (saveDraft=false) => {
   const g = id => document.getElementById(id);
-  const body = { title: g("nt-title").value.trim(), goal: g("nt-goal").value.trim(),
-                 files: g("nt-files").value.trim(), difficulty: g("nt-diff").value,
-                 repo: g("nt-repo").value.trim(), git_init: g("nt-gitinit").checked,
-                 stack: g("nt-stack").value,
-                 irreversible: g("nt-irr").checked };
+  const title = g("nt-title").value.trim(), goal = g("nt-goal").value.trim();
   const msg = g("nt-msg");
-  const r = await fetch("/api/ticket", {method:"POST", headers:{"Content-Type":"application/json"},
-                                        body: JSON.stringify(body)});
-  const j = await r.json().catch(()=>({error:"server error"}));
-  if(j.ok){ msg.className="msg ok";
-            msg.textContent = "created "+j.id+" (in draft)" + (j.git ? " · git-isolated" : "");
-            g("nt-title").value=""; g("nt-goal").value=""; g("nt-files").value="";
-            g("nt-repo").value=""; g("nt-stack").value="";
-            g("nt-gitinit").checked=false; g("nt-irr").checked=false;
-            tickPoll(); }
-  else { msg.className="msg err"; msg.textContent = j.error || "could not create task"; }
+  if(!title){ msg.className="msg err"; msg.textContent="title required"; return; }
+  if(!goal){ msg.className="msg err"; msg.textContent="goal required"; return; }
+  if(ntBusy){
+    if(saveDraft && ntInterview) ntInterview.abort();
+    return;
+  }
+  ntBusy = true;
+  const goalVersion = ntGoalVersion;
+  try {
+    let uiReviewPending = ntQs === null;
+    if(ntQs === null && !saveDraft){
+      msg.className="msg"; msg.textContent="checking whether this work needs a UI decision…";
+      let qj;
+      try {
+        ntInterview = new AbortController();
+        const qr = await fetch("/api/epic/questions", {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({goal, ui_only:true, max_questions:1}),
+          signal:ntInterview.signal
+        });
+        qj = await qr.json();
+      } catch(e) { qj = {ok:false}; }
+      finally { ntInterview = null; }
+      // Editing the goal invalidates even an interview that is still in flight.
+      if(goalVersion !== ntGoalVersion) return;
+      if(qj?.ok && Array.isArray(qj.questions)){
+        ntQs = qj.questions;
+        uiReviewPending = false;
+        if(ntQs.length){
+          renderQuestionSet(ntQs, "nt-qs", "nt", "resetNtQs");
+          g("nt-create-btn").textContent="Create with this UI";
+          const count = ntQs[0].options?.length||ntQs.length;
+          msg.className="msg"; msg.textContent=`choose one of ${count} UI templates, then create the ticket`;
+          return;
+        }
+      }
+    }
+
+    const body = { title, goal, files: g("nt-files").value.trim(),
+                   difficulty: g("nt-diff").value, repo: g("nt-repo").value.trim(),
+                   git_init: g("nt-gitinit").checked, stack: g("nt-stack").value,
+                   irreversible: g("nt-irr").checked, ui_review_pending:uiReviewPending,
+                   answers: collectQuestionAnswers(ntQs, "nt") };
+    const r = await fetch("/api/ticket", {method:"POST", headers:{"Content-Type":"application/json"},
+                                          body: JSON.stringify(body)});
+    const j = await r.json().catch(()=>({error:"server error"}));
+    if(j.ok){ msg.className="msg ok";
+              msg.textContent = "created "+j.id+" (in draft)" + (j.git ? " · git-isolated" : "")
+                + (j.ui_review_pending ? " · UI review pending: open the ticket to record a direction or confirm no UI changes before execution" : "");
+              if(goalVersion === ntGoalVersion){
+                g("nt-title").value=""; g("nt-goal").value=""; g("nt-files").value="";
+                g("nt-repo").value=""; g("nt-stack").value="";
+                g("nt-gitinit").checked=false; g("nt-irr").checked=false;
+                resetNtQs();
+              }
+              tickPoll(); }
+    else { msg.className="msg err"; msg.textContent = j.error || "could not create task"; }
+  } catch(e) {
+    msg.className="msg err"; msg.textContent="could not save the ticket — check the server connection";
+  } finally { ntBusy = false; }
 };
-let epQs = null;   // interview questions currently on screen (null = not asked yet)
 
 window.pickFolder = async (inputId, btn) => {
   btn.disabled = true; btn.textContent = "…";   // the native dialog is open on this machine
@@ -773,14 +963,15 @@ window.resetEpQs = () => {   // editing the goal makes shown questions stale
   document.getElementById("ep-plan-btn").textContent = "Decompose & plan";
 };
 
+window.resetNtQs = () => {
+  ntGoalVersion++;
+  ntQs = null;
+  document.getElementById("nt-qs").innerHTML = "";
+  document.getElementById("nt-create-btn").textContent = "Create task";
+};
+
 function renderEpQs(){
-  document.getElementById("ep-qs").innerHTML = epQs.map((q,i)=>`
-    <div class="epq">
-      <div class="epq-q">${esc(q.q)}</div>
-      ${q.why?`<div class="epq-why">${esc(q.why)}</div>`:""}
-      <input id="ep-q-${i}" value="${esc(q.suggest||"")}" placeholder="your answer (blank = let the planner decide)">
-    </div>`).join("")
-    + `<div class="epq-skip"><a href="#" onclick="resetEpQs();return false">clear questions</a></div>`;
+  renderQuestionSet(epQs, "ep-qs", "ep", "resetEpQs");
 }
 
 window.planEpic = async () => {
@@ -800,13 +991,16 @@ window.planEpic = async () => {
       renderEpQs();
       g("ep-plan-btn").textContent = "Plan with these decisions";
       msg.className="msg";
-      msg.textContent = epQs.length + " question(s) — keep the suggestions or edit them, then plan";
+      const uiChoice = epQs.find(q=>q.kind==="ui_template");
+      msg.textContent = uiChoice
+        ? `choose one of ${uiChoice.options.length} UI templates, review the other decisions, then plan`
+        : epQs.length + " question(s) — keep the suggestions or edit them, then plan";
       return;
     }
     // no questions: the epic was specific enough — plan straight away
   }
 
-  const answers = (epQs||[]).map((q,i)=>({q: q.q, a: g("ep-q-"+i).value.trim()}));
+  const answers = collectQuestionAnswers(epQs, "ep");
   msg.className="msg"; msg.textContent="planning… a planner agent is decomposing this into tickets";
   const body = { goal, repo: g("ep-repo").value.trim(),
                  stack: g("ep-stack").value, git_init: g("ep-git").checked,
@@ -837,6 +1031,16 @@ window.addAgent = async () => {
             g("ag-id").value=""; g("ag-model").value=""; g("ag-base").value=""; tickPoll(); }
   else { msg.className="msg err"; msg.textContent = j.error || "could not add agent"; }
 };
+window.addOllama = async () => {
+  const msg = document.getElementById("ag-msg");
+  const j = await api("/api/agent/ollama", "POST");
+  if(j.ok){
+    msg.className="msg ok"; msg.textContent="registered "+j.id+" using the detected local model";
+    tickPoll();
+  } else {
+    msg.className="msg err"; msg.textContent=j.error||"could not register Ollama";
+  }
+};
 window.delAgent = async id => { await api("/api/agent/delete?id="+encodeURIComponent(id), "POST"); tickPoll(); };
 window.calAgent = async id => {
   if(!window.confirm("Calibrate "+id+"?\nRuns ONE real benchmark build against its endpoint and seeds its cost profile from the measured spend. Uses a little of its model budget.")) return;
@@ -856,6 +1060,7 @@ window.saveTicket = async (id, requeue) => {
                  difficulty: g("ed-diff").value, cost_cap: parseFloat(g("ed-cap").value),
                  attempts: parseInt(g("ed-att").value), tokens_m: parseFloat(g("ed-tok").value),
                  agent: g("ed-agent").value, requeue };
+  if(g("ed-ui-direction")) body.ui_direction = g("ed-ui-direction").value;
   const msg = g("ed-msg");
   const r = await fetch("/api/ticket/update", {method:"POST", headers:{"Content-Type":"application/json"},
                                                body: JSON.stringify(body)});

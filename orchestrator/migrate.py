@@ -10,7 +10,10 @@ learning loop's one table is all we need.)
 
 from __future__ import annotations
 
+import json
 import os
+
+from . import ollama_live
 
 try:
     import psycopg
@@ -128,12 +131,46 @@ end $$ language plpgsql;
 """
 
 
+def register_ollama(conn) -> dict | None:
+    """Enroll Ollama only when a usable local model is actually present.
+
+    This keeps a machine without Ollama from receiving an active free bidder,
+    while repeated launches preserve every operator-tuned roster field.
+    """
+    info = ollama_live.health(force=True)
+    if not info.get("ok"):
+        return None
+    agent = ollama_live.agent_values(info)
+    reputation = {
+        "rep": 1.0,
+        "optimism": agent["optimism"],
+        "true_cost": {
+            "easy": agent["easy"],
+            "medium": agent["medium"],
+            "hard": agent["hard"],
+        },
+        "base_url": agent["base_url"],
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            """insert into agents (id, role, model, reputation, active)
+               values (%s, 'builder', %s, %s::jsonb, true)
+               on conflict (id) do nothing""",
+            (agent["id"], agent["model"], json.dumps(reputation)),
+        )
+    return agent
+
+
 def main() -> None:
-    with psycopg.connect(DSN) as conn, conn.cursor() as cur:
-        cur.execute(DDL)
+    with psycopg.connect(DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(DDL)
+        ollama = register_ollama(conn)
         conn.commit()
         print("migrations applied (Codex agent, lint rules, spend roles, recovery "
               "transitions, dead-dependency escalation)")
+        if ollama:
+            print(f"Ollama agent ready ({ollama['model']})")
 
 
 if __name__ == "__main__":

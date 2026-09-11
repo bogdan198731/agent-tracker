@@ -21,26 +21,55 @@ from orchestrator import projects
 
 DIFFICULTIES = {"easy", "medium", "hard"}
 PLANNER_STACK = "planner"
+UI_TEMPLATE_KIND = "ui_template"
+UI_TEMPLATE_LAYOUTS = {
+    "dashboard", "sidebar", "landing", "editorial", "cards", "workspace",
+}
 
 
 def _norm(s: str) -> str:
     return (s or "").strip().lower()
 
 
-def interview_prompt(goal: str, max_questions: int = 5) -> str:
-    """Stage one: before planning, ask the human the questions whose answers would
-    most change the plan (architecture, language, storage, integrations, scope)."""
+def interview_prompt(goal: str, max_questions: int = 5,
+                     ui_only: bool = False) -> str:
+    """Ask for the human decisions that must bind the work contract.
+
+    UI-bearing work gets a mandatory visual-direction gate with 2-3 concrete
+    templates. ``ui_only`` reuses that gate for a directly-created ticket without
+    asking the broader epic-planning questions.
+    """
+    scope = (
+        "Only decide whether the requested outcome includes a user-facing visual UI. "
+        "If it does, return the UI template question described below; otherwise return "
+        "an empty array. Do not ask any other questions."
+        if ui_only else
+        "Ask the human the clarifying questions whose answers would most change the "
+        "plan — architecture, language/runtime, storage and which database if any, "
+        "integrations, and scope boundaries."
+    )
     return (
         "You are the planner in an agent-run issue tracker. Before decomposing the "
-        "epic below into tickets, ask the human the clarifying questions whose answers "
-        "would most change the plan — architecture, language/runtime, storage and "
-        "which database if any, integrations, scope boundaries.\n\n"
+        f"epic below into tickets, produce clarifying questions. {scope}\n\n"
         f"## Epic\n{goal}\n\n"
         f"Return ONLY a JSON array (no prose, no markdown) of at most {max_questions} "
         'questions, ordered by how much the answer changes the plan. Each element: '
         '{"q": the question in one sentence, "why": what the answer decides, '
-        '"suggest": a sensible default answer}. Only ask what the epic text leaves '
-        "genuinely undecided; if it is already specific enough, return []."
+        '"suggest": a sensible default answer or option id, "kind": "text" or '
+        '"ui_template", "options": []}. For a normal text question, options must be []. '
+        "If the requested outcome includes any user-facing visual UI (web page, app "
+        "screen, dashboard, game interface, desktop GUI, or similar), ALWAYS make the "
+        "first question kind ui_template and provide exactly 2 or 3 distinct, concrete "
+        "template examples tailored to the product. Do this even when the prompt names "
+        "a visual style; include that direction as the suggested option so the human "
+        "still owns the choice. Each UI option must be "
+        '{"id": "short-stable-id", "name": "short display name", '
+        '"description": "one sentence describing layout, hierarchy, and tone", '
+        '"layout": "dashboard"|"sidebar"|"landing"|"editorial"|"cards"|"workspace"}. '
+        "For that question, suggest must equal one option id. Do not produce a UI "
+        "template question for API-only, backend-only, library, or CLI work. Other than "
+        "the mandatory UI choice, only ask what the epic leaves genuinely undecided; "
+        "if it has no UI and is already specific enough, return []."
     )
 
 
@@ -54,13 +83,71 @@ def parse_questions(text: str) -> list[dict]:
     qs = json.loads(m.group(0))
     if not isinstance(qs, list):
         raise ValueError("planner returned a non-list for questions")
-    return [{"q": q["q"].strip(), "why": (q.get("why") or "").strip(),
-             "suggest": (q.get("suggest") or "").strip()}
-            for q in qs if isinstance(q, dict) and (q.get("q") or "").strip()]
+    out = []
+    for q in qs:
+        if not isinstance(q, dict) or not (q.get("q") or "").strip():
+            continue
+        item = {"q": q["q"].strip(), "why": (q.get("why") or "").strip(),
+                "suggest": (q.get("suggest") or "").strip()}
+        if _norm(q.get("kind")) == UI_TEMPLATE_KIND:
+            raw_options = q.get("options") or []
+            if not isinstance(raw_options, list) or not 2 <= len(raw_options) <= 3:
+                raise ValueError("a UI template question must contain 2 or 3 options")
+            options = []
+            seen_ids = set()
+            for option in raw_options:
+                if not isinstance(option, dict):
+                    raise ValueError("each UI template option must be an object")
+                oid = _norm(option.get("id")).replace(" ", "-")
+                name = (option.get("name") or "").strip()
+                description = (option.get("description") or "").strip()
+                layout = _norm(option.get("layout"))
+                if not oid or not name or not description:
+                    raise ValueError("each UI template option needs id, name, and description")
+                if oid in seen_ids:
+                    raise ValueError(f"duplicate UI template option id: {oid}")
+                if layout not in UI_TEMPLATE_LAYOUTS:
+                    raise ValueError(f"unsupported UI template layout: {layout or '(empty)'}")
+                seen_ids.add(oid)
+                options.append({"id": oid, "name": name, "description": description,
+                                "layout": layout})
+            suggested = _norm(item["suggest"])
+            if suggested not in seen_ids:
+                suggested = options[0]["id"]
+            item.update({"kind": UI_TEMPLATE_KIND, "options": options,
+                         "suggest": suggested})
+        out.append(item)
+    return out
 
 
-def interview(goal: str, propose_fn, max_questions: int = 5) -> list[dict]:
-    return parse_questions(propose_fn(interview_prompt(goal, max_questions)))
+def interview(goal: str, propose_fn, max_questions: int = 5,
+              ui_only: bool = False) -> list[dict]:
+    return parse_questions(propose_fn(interview_prompt(goal, max_questions, ui_only)))
+
+
+def normalize_answers(raw_answers: list[dict] | None) -> list[dict]:
+    """Normalize human answers for prompt injection and durable storage.
+
+    UI selection metadata is retained so the event log and ticket spec can
+    attribute the chosen template, while provider prompts continue to consume
+    the neutral question/answer pair.
+    """
+    answers = []
+    for raw in raw_answers or []:
+        if not isinstance(raw, dict):
+            continue
+        question = (raw.get("q") or "").strip()
+        answer = (raw.get("a") or "").strip()
+        if not question or not answer:
+            continue
+        decision = {"q": question, "a": answer}
+        if _norm(raw.get("kind")) == UI_TEMPLATE_KIND:
+            decision["kind"] = UI_TEMPLATE_KIND
+            option_id = _norm(raw.get("option_id")).replace(" ", "-")
+            if option_id:
+                decision["option_id"] = option_id
+        answers.append(decision)
+    return answers
 
 
 def stack_prompt(goal: str, answers: list[dict] | None = None) -> str:
@@ -209,7 +296,12 @@ def plan(epic_id: str, goal: str, propose_fn, repo: str | None = None,
         hint = stack_hint or projects.hint_from_answers(answers)
     profile = projects.detect(repo, hint) if repo else None
     text = propose_fn(decomposition_prompt(goal, repo, max_tickets, answers, profile))
-    return build_tickets(epic_id, parse_plan(text), repo, profile)
+    tickets = build_tickets(epic_id, parse_plan(text), repo, profile)
+    decisions = normalize_answers(answers)
+    if decisions:
+        for ticket in tickets:
+            ticket["spec"]["decisions"] = [dict(d) for d in decisions]
+    return tickets
 
 
 def sim_interview(_prompt: str) -> str:

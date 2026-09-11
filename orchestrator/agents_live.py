@@ -178,6 +178,8 @@ def builder_prompt(ticket: dict) -> str:
 
 
 def reviewer_prompt(ticket: dict, diff: str) -> str:
+    from . import workers
+
     spec = ticket["spec"]
     no_change = not diff.strip() or "no textual changes detected" in diff.lower()
     recovery = (ticket.get("execution") or {}).get("recovery_notes")
@@ -210,6 +212,7 @@ def reviewer_prompt(ticket: dict, diff: str) -> str:
         f"Goal: {spec.get('goal', '')}\n"
         f"Constraints: {spec.get('constraints', [])}\n"
         f"Non-goals: {spec.get('non_goals', [])}\n\n"
+        + workers.render_decisions(spec) + "\n\n"
         + ("## Recovery-agent report (independently verify; do not trust blindly)\n"
            + recovery[-3000:] + "\n\n" if recovery else "")
         + f"## Diff under review\n```diff\n{diff}\n```\n\n"

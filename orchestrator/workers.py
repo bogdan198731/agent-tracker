@@ -79,6 +79,15 @@ def spawn_real_builder(ticket: dict, sandbox_path: str) -> None:
     raise NotImplementedError("simulation only — see docstring for the real wiring")
 
 
+def render_decisions(spec: dict) -> str:
+    """Human decisions are binding contract terms for every worker role."""
+    decisions = spec.get("decisions") or []
+    if not decisions:
+        return ""
+    return "## Human decisions (binding)\n" + "\n".join(
+        f"- {d['q']}: {d['a']}" for d in decisions)
+
+
 def render_prompt(ticket: dict) -> str:
     """The ticket, serialized as the builder's entire world."""
     spec = ticket["spec"]
@@ -98,6 +107,9 @@ def render_prompt(ticket: dict) -> str:
         "## Acceptance (all must pass; CI verifies, not you)",
         *(f"- {a}" for a in ticket["acceptance"]),
     ]
+    decisions = render_decisions(spec)
+    if decisions:
+        lines.append(decisions)
     notes = ticket["execution"].get("review_notes", [])
     if notes:
         lines += ["## Reviewer feedback from previous attempt", *(f"- {n}" for n in notes)]

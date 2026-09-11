@@ -33,7 +33,8 @@ except ImportError:  # pragma: no cover
 
 from orchestrator import orchestrator as orch  # noqa: E402
 from orchestrator import (backends, calibrate, cancellation, codex_live, context,
-                          dispatcher, planner, pool, projects, runners, sandbox)  # noqa: E402
+                          dispatcher, ollama_live, planner, pool, projects, runners,
+                          sandbox)  # noqa: E402
 
 DSN = orch.DSN
 INDEX_PATH = Path(__file__).parent / "index.html"
@@ -140,7 +141,9 @@ def snapshot(conn) -> dict:
     live = _run_state["live"]
     label = "run" if _run_state["sim"] else (f"building {', '.join(sorted(live))}" if live else "")
     codex_used = any(runners.provider_of(a.get("model")) == "codex" for a in agents)
-    health = {"codex": codex_live.health()} if codex_used else {}
+    health = {"ollama": ollama_live.health()}
+    if codex_used:
+        health["codex"] = codex_live.health()
     return {"tickets": tickets, "events": events, "spend_total": spend,
             "agents": agents, "human_queue": human_queue, "counts": counts,
             "epics": epics, "building": sorted(live),
@@ -250,9 +253,25 @@ def git_init(folder: Path) -> None:
             raise ValueError(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[:200]}")
 
 
+def _record_ui_template_decisions(cur, ticket_id: str,
+                                  decisions: list[dict]) -> None:
+    """Write the human's visual-direction gate choice to the event log."""
+    for decision in decisions:
+        if decision.get("kind") != planner.UI_TEMPLATE_KIND:
+            continue
+        payload = {"question": decision["q"], "answer": decision["a"],
+                   "option_id": decision.get("option_id")}
+        cur.execute(
+            """insert into events (ticket_id, kind, payload, actor)
+               values (%s,'human.ui_template_selected',%s::jsonb,'human:ui')""",
+            (ticket_id, json.dumps(payload)))
+
+
 def create_ticket(conn, data: dict) -> dict:
-    """Insert a lint-valid ticket in draft from the UI form. Raises ValueError on
-    bad input so the client shows a clear message instead of a silent draft stall."""
+    """Save a draft, holding unresolved UI decisions at the spec-lint gate.
+
+    Raise ValueError on bad input so the client shows a clear message.
+    """
     title = (data.get("title") or "").strip()
     goal = (data.get("goal") or "").strip()
     if not title:
@@ -264,8 +283,13 @@ def create_ticket(conn, data: dict) -> dict:
     irreversible = bool(data.get("irreversible"))
     repo = (data.get("repo") or "").strip()
     stack_choice = _stack_choice(data.get("stack"))
+    decisions = planner.normalize_answers(data.get("answers"))
 
     spec = {"goal": goal, "difficulty": difficulty}
+    if data.get("ui_review_pending"):
+        spec["ui_review_pending"] = True
+    if decisions:
+        spec["decisions"] = decisions
     if files:
         spec["files"] = files
     if repo:                                    # where a live run generates the code
@@ -304,9 +328,14 @@ def create_ticket(conn, data: dict) -> dict:
              json.dumps(BUDGET), json.dumps(risk)))
         cur.execute("insert into events (ticket_id, kind, actor) values (%s,'ticket.created','human:ui')",
                     (tid,))
+        _record_ui_template_decisions(cur, tid, decisions)
+        if spec.get("ui_review_pending"):
+            cur.execute("""insert into events (ticket_id, kind, actor)
+                           values (%s,'ticket.ui_review_pending','human:ui')""", (tid,))
     conn.commit()
     # 'git' reflects the mode a live build will use: isolated worktree vs edit-in-place.
-    return {"id": tid, "git": bool(repo and (Path(repo) / ".git").exists())}
+    return {"id": tid, "git": bool(repo and (Path(repo) / ".git").exists()),
+            "ui_review_pending": bool(spec.get("ui_review_pending"))}
 
 
 def create_agent(conn, data: dict) -> str:
@@ -345,7 +374,14 @@ def create_agent(conn, data: dict) -> str:
     conn.commit()
     # The API key is never stored in the DB — it's read from this env var (or the
     # global AGENT_TRACKER_OPENAI_KEY). Tell the operator which one to set.
-    return {"id": aid, "key_env": runners.key_env_for(aid) if base else None}
+    return {"id": aid,
+            "key_env": (runners.key_env_for(aid)
+                        if base and runners.provider_of(model) != "ollama" else None)}
+
+
+def register_ollama(conn) -> dict:
+    """Detect the local Ollama server and enroll its best installed coding model."""
+    return create_agent(conn, ollama_live.agent_values(ollama_live.health(force=True)))
 
 
 def delete_agent(conn, aid: str) -> None:
@@ -456,13 +492,18 @@ def _record_planner_failovers(conn, failovers: list[dict],
 def epic_questions(conn, data: dict) -> dict:
     """Stage one of planning: the planner agent reads the epic and asks the human
     the questions whose answers would most change the plan (language, storage,
-    architecture...). One LLM call; no DB writes until the plan itself."""
+    architecture...). UI-only mode exposes the same visual-direction gate to
+    direct tickets. One LLM call; no ticket writes until the decision is made."""
     goal = (data.get("goal") or "").strip()
     if not goal:
         raise ValueError("epic goal is required")
-    n = max(1, min(8, int(data.get("max_questions") or 5)))
+    ui_only = bool(data.get("ui_only"))
+    n = 1 if ui_only else max(1, min(8, int(data.get("max_questions") or 5)))
     propose, failovers = _planner_proposer(conn)
-    questions = planner.interview(goal, propose, n)
+    questions = planner.interview(goal, propose, n, ui_only=ui_only)
+    if ui_only:
+        questions = [q for q in questions
+                     if q.get("kind") == planner.UI_TEMPLATE_KIND][:1]
     _record_planner_failovers(conn, failovers)
     conn.commit()
     return {"questions": questions}
@@ -475,9 +516,7 @@ def plan_epic(conn, data: dict) -> dict:
     goal = (data.get("goal") or "").strip()
     if not goal:
         raise ValueError("epic goal is required")
-    answers = [{"q": (a.get("q") or "").strip(), "a": (a.get("a") or "").strip()}
-               for a in (data.get("answers") or [])
-               if (a.get("q") or "").strip() and (a.get("a") or "").strip()]
+    answers = planner.normalize_answers(data.get("answers"))
     repo = (data.get("repo") or "").strip() or None
     stack_choice = _stack_choice(data.get("stack"), allow_planner=True)
     if repo:
@@ -521,6 +560,7 @@ def plan_epic(conn, data: dict) -> dict:
                        values (%s,'epic.planned',%s::jsonb,%s)""",
                     (epic_id, json.dumps({"tickets": [t["id"] for t in tickets]}),
                      planner_actor))
+        _record_ui_template_decisions(cur, epic_id, answers)
         for t in tickets:
             links = {"blocks": [], "blocked_by": t["blocked_by"], "relates": []}
             cur.execute(
@@ -694,6 +734,16 @@ def update_ticket(conn, data: dict) -> dict:
         goal = (data.get("goal") or "").strip()
         if goal and goal != spec.get("goal"):
             spec["goal"] = changed["goal"] = goal
+        ui_direction = (data.get("ui_direction") or "").strip()
+        if spec.get("ui_review_pending") and ui_direction:
+            decision = {"q": "Which visual direction (or no UI changes)?",
+                        "a": ui_direction, "kind": planner.UI_TEMPLATE_KIND,
+                        "option_id": "manual"}
+            spec["decisions"] = changed["decisions"] = [
+                *(spec.get("decisions") or []), decision]
+            spec.pop("ui_review_pending")
+            changed["ui_review_pending"] = False
+            _record_ui_template_decisions(cur, tid, [decision])
         if "files" in data:
             files = [f.strip() for f in (data.get("files") or "").split(",") if f.strip()]
             if files != (spec.get("files") or []):
@@ -999,6 +1049,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, **epic_questions(conn, self._body())})
                 elif path == "/api/agent":
                     self._json({"ok": True, **create_agent(conn, self._body())})
+                elif path == "/api/agent/ollama":
+                    self._json({"ok": True, **register_ollama(conn)})
                 elif path == "/api/agent/delete":
                     delete_agent(conn, qs.get("id", [""])[0]); self._json({"ok": True})
                 elif path == "/api/agent/calibrate":
