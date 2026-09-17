@@ -328,7 +328,7 @@ def builder_prompt(ticket: dict, worktree: str | None = None) -> str:
     builders from reaching for the spec's own repo path, which is outside the
     sandbox and denied.
     """
-    from . import agent_profiles, context, sandbox, workers  # render_prompt: the ticket IS the prompt
+    from . import agent_profiles, context, sandbox, test_author, workers  # render_prompt: the ticket IS the prompt
 
     role = agent_profiles.specialty_instructions((ticket.get("execution") or {}).get("specialty"))
     here = f" ({worktree})" if worktree else ""
@@ -353,12 +353,57 @@ def builder_prompt(ticket: dict, worktree: str | None = None) -> str:
         "(entry points, wiring, configs) belong to the ticket that lists them — other "
         "tickets merge in parallel, and out-of-footprint edits cause merge conflicts.\n"
     )
+    prompt += test_author.prompt_section(ticket)
     ctx = context.for_prompt(sandbox.repo_for(ticket))
     if ctx:  # the project's living memory: decisions, module map, known issues
         prompt += "\n## Project context (CONTEXT.md, maintained by the fleet)\n" + ctx + "\n"
     feedback = ticket["execution"].get("feedback", [])
     if feedback:
         prompt += "\n## Feedback from previous attempt (fix this)\n" + feedback[-1]
+    return prompt
+
+
+def test_author_prompt(ticket: dict, worktree: str | None = None) -> str:
+    """The QA agent's assignment: acceptance tests from the goal, before any code exists."""
+    from . import context, sandbox, workers
+
+    spec = ticket.get("spec") or {}
+    tid = ticket["id"].lower()
+    here = f" ({worktree})" if worktree else ""
+    prompt = (
+        "You are the QA agent in an agent-run issue tracker. No implementation for this "
+        "ticket exists yet. Write automated acceptance tests that a correct implementation "
+        "of the goal must pass. A different agent implements the goal afterwards, and it "
+        "cannot change your tests.\n\n"
+        f"## Ticket {ticket['id']}: {ticket.get('title', '')}\n"
+        f"Goal: {spec.get('goal', '')}\n"
+        f"Constraints: {spec.get('constraints', [])}\n"
+        f"Non-goals: {spec.get('non_goals', [])}\n"
+        f"Files the implementation is expected to touch: {spec.get('files', [])}\n\n"
+        + workers.render_decisions(spec) + "\n\n"
+        "## Rules\n"
+        f"- Your working directory is this ticket's sandbox{here}; use relative paths.\n"
+        "- Read the existing code, tests and test tooling first. Use the tooling the "
+        "project already has and add no dependencies.\n"
+        "- Write NEW test files only, dedicated to this ticket (for example "
+        f"`tests/acceptance/{tid}.test.mjs` or `tests/test_{tid.replace('-', '_')}.py`); the "
+        "path must contain `test`. Do not edit existing files and do not write "
+        "implementation code: the harness discards anything else.\n"
+        "- Test what the goal promises from the outside: observable behavior, public "
+        "functions, and the exact values or messages the ticket names. Cover every "
+        "\"done when\" condition that can be checked without a browser, network or human.\n"
+        "- Make the tests deterministic: no real network, no timing races, and seeded or "
+        "injected randomness.\n"
+        "- The tests should fail now because the behavior is missing, and pass once the "
+        "goal is implemented. Do not assert details the goal leaves open.\n"
+        "- You run unattended: nobody answers questions. Decide within the goal and decisions.\n"
+        "- End with one final line in exactly this form, naming the command that runs ONLY "
+        "your test files from the repository root, without a shell:\n"
+        'TEST COMMAND: ["node", "--test", "tests/acceptance/example.test.mjs"]\n'
+    )
+    ctx = context.for_prompt(sandbox.repo_for(ticket))
+    if ctx:
+        prompt += "\n## Project context (CONTEXT.md, maintained by the fleet)\n" + ctx + "\n"
     return prompt
 
 
@@ -374,12 +419,13 @@ def needs_explicit_approval(ticket: dict, diff: str) -> bool:
 
 
 def reviewer_prompt(ticket: dict, diff: str) -> str:
-    from . import workers
+    from . import test_author, workers
 
     spec = ticket["spec"]
     no_change = no_diff(diff)
     incomplete = not no_change and bool((ticket.get("execution") or {}).get("incomplete_build"))
     recovery = (ticket.get("execution") or {}).get("recovery_notes")
+    authored = [item["path"] for item in (test_author.record_of(ticket) or {}).get("files") or []]
     return (
         "You are the review gate in an agent-run issue tracker. A different agent "
         "wrote the diff below. The deterministic CI gate has ALREADY run the "
@@ -414,6 +460,10 @@ def reviewer_prompt(ticket: dict, diff: str) -> str:
            "`VERDICT: approve`; if any part of the goal is missing, request changes and "
            "name what is missing.\n\n"
            if incomplete else "")
+        + ("Acceptance tests written by a separate QA agent before the build are part of the "
+           "passing gate: " + ", ".join(authored) + ". The harness reverts changes to them; "
+           "block code that special-cases or bypasses them.\n\n"
+           if authored else "")
         + f"## Ticket {ticket['id']}: {ticket['title']}\n"
         f"Goal: {spec.get('goal', '')}\n"
         f"Constraints: {spec.get('constraints', [])}\n"
@@ -457,7 +507,7 @@ def parse_verdict(text: str, explicit_approval: bool = False) -> str:
 
 def recovery_prompt(ticket: dict, issue: str) -> str:
     """Give a bounded recovery agent the failing ticket and its concrete evidence."""
-    from . import context, sandbox, workers
+    from . import context, sandbox, test_author, workers
 
     prompt = workers.render_prompt(ticket) + (
         "\n\n## Recovery assignment\n"
@@ -519,7 +569,7 @@ def recovery_prompt(ticket: dict, issue: str) -> str:
         "reviewer after any resolved outcome.\n\n"
         "End with exactly one plain-text final line, without Markdown backticks: "
         "RECOVERY: repaired, RECOVERY: retry, or RECOVERY: needs_human."
-    )
+    ) + test_author.prompt_section(ticket)
     ctx = context.for_prompt(sandbox.repo_for(ticket))
     if ctx:
         prompt += "\n\n## Project context\n" + ctx
@@ -546,6 +596,15 @@ def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
     return run_claude(
         builder_prompt(ticket, worktree) + tool_rules(tools, turns), cwd=worktree,
         allowed_tools=tools, model=model or os.environ.get("AGENT_TRACKER_BUILDER_MODEL"),
+        max_turns=turns, timeout=worker_timeout(ticket), ticket_id=ticket["id"],
+    )
+
+
+def run_test_author(ticket: dict, worktree: str, model: str | None = None) -> dict:
+    tools, turns = worker_tools(ticket), worker_turns(ticket)
+    return run_claude(
+        test_author_prompt(ticket, worktree) + tool_rules(tools, turns), cwd=worktree,
+        allowed_tools=tools, model=model or os.environ.get("AGENT_TRACKER_TESTER_MODEL"),
         max_turns=turns, timeout=worker_timeout(ticket), ticket_id=ticket["id"],
     )
 

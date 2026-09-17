@@ -812,6 +812,9 @@ function render(d){
     else if(kind==="agent.hook_added") detail = `hook added: ${p.hook?.run||""}`;
     else if(kind==="agent.hook_removed") detail = `hook removed: ${p.hook?.run||""}`;
     else if(kind==="agent.removed") detail = "agent removed";
+    else if(kind==="ticket.tests_authored")
+      detail = `acceptance tests written first: ${(p.files||[]).join(", ")}${p.red_before_build===false?" (already passing)":""}`;
+    else if(kind==="ticket.tests_skipped") detail = `acceptance tests skipped: ${p.reason||""}`;
     else if(kind==="bid.awarded" && e.payload) detail = `awarded ${e.payload.winner} ($${e.payload.bid})`;
     else if(kind==="provider.failover" && e.payload) detail =
       `${e.payload.role||"agent"} failover: ${e.payload.from?.provider||"?"} -> ${e.payload.to?.provider||"?"}`;

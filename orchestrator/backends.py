@@ -12,7 +12,7 @@ carry everything across ticks.
 
 from __future__ import annotations
 
-from . import agents_live, rails, runners, sandbox, workers  # noqa: F401 (agents_live kept for compat)
+from . import agents_live, rails, runners, sandbox, test_author, workers  # noqa: F401 (agents_live kept for compat)
 
 
 class SimBackend:
@@ -92,8 +92,18 @@ class LiveBackend:
                     "provider_failover")
                    if k in res}}
 
+    def author_tests(self, ticket: dict) -> dict:
+        """A QA agent writes the ticket's acceptance tests before the build."""
+        return test_author.author(ticket)
+
     def run_checks(self, ticket: dict) -> tuple[bool, list[str]]:
-        return sandbox.run_acceptance(ticket)
+        restored = test_author.enforce(ticket)   # authored tests back to what QA wrote
+        green, failures = sandbox.run_acceptance(ticket)
+        if restored and not green:
+            failures = [("The acceptance tests written before the build were changed, so the "
+                         "harness restored them: " + ", ".join(restored)
+                         + ". Make the code pass them as written."), *failures]
+        return green, failures
 
     def review(self, ticket: dict) -> dict:
         wt = sandbox.workdir(ticket)

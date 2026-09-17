@@ -404,6 +404,46 @@ def run_reviewer(ticket: dict, worktree: str, diff: str) -> dict:
     return _capacity_failover(ticket, "reviewer", primary, invoke)
 
 
+def run_test_author(ticket: dict, worktree: str) -> dict:
+    """The QA agent: AGENT_TRACKER_TESTER_MODEL, else a registered QA-type agent
+    (attached by the orchestrator as execution.tester_route), else the ticket's model."""
+    ex = ticket["execution"]
+    override = os.environ.get("AGENT_TRACKER_TESTER_MODEL")
+    qa = ex.get("tester_route") or {}
+    if override:
+        primary = {"agent_id": "qa", "model": override, "endpoint": {}}
+    elif qa.get("model"):
+        primary = {"agent_id": qa.get("agent_id"), "model": qa["model"],
+                   "endpoint": qa.get("endpoint") or {}}
+    else:
+        primary = {"agent_id": ex.get("assignee"),
+                   "model": ex.get("model") or os.environ.get("AGENT_TRACKER_BUILDER_MODEL"),
+                   "endpoint": ex.get("endpoint") or {}}
+
+    def invoke(route):
+        routed = _ticket_for_route(ticket, route)
+        route_model = route.get("model")
+        if provider_of(route_model) == "claude":
+            res = agents_live.run_test_author(routed, worktree, model=route_model)
+        elif provider_of(route_model) == "codex":
+            from . import codex_live
+            res = codex_live.run_test_author(routed, worktree, model=route_model)
+        else:
+            ep = route.get("endpoint") or {}
+            res = _openai_agent(
+                agents_live.test_author_prompt(routed, worktree), worktree, route_model,
+                read_only=False, max_turns=agents_live.worker_turns(ticket),
+                agent_id=route.get("agent_id") or "qa",
+                base=ep.get("base"), price=ep.get("price"),
+                log=_live_log(ticket, "tester"), acceptance=ticket.get("acceptance"),
+                ticket_id=ticket["id"],
+                budget=(routed.get("execution") or {}).get("budget_remaining"))
+        return {**res, "agent_id": route.get("agent_id") or route.get("assignee") or "qa",
+                "model": route_model}
+
+    return _capacity_failover(ticket, "tester", primary, invoke)
+
+
 def run_recovery(ticket: dict, worktree: str, issue: str) -> dict:
     ex = ticket["execution"]
     override = os.environ.get("AGENT_TRACKER_RECOVERY_MODEL")

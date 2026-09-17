@@ -70,6 +70,30 @@ opts in, and an object pins `target` (`auto`, `web`, `process`), `command`, `dir
 `timeout`. Acceptance is fixed when a ticket is created, so older tickets keep their
 original gates.
 
+A builder that writes its own tests grades its own work, so live git tickets get their
+**acceptance tests written first** by a separate QA agent (`orchestrator/test_author.py`).
+It runs after dispatch, before the builder, and writes new test files from the goal
+alone. It ends with a `TEST COMMAND: [...]` line naming a shell-free command that runs
+only those files.
+
+The harness then owns the tests:
+- edits to anything but new test files are reverted;
+- the command must run (failing before the build is expected);
+- the tests are committed, and a copy is kept in `runs/<ticket>/acceptance_tests/`;
+- the command joins the ticket's gate on every worker copy, so the builder may run it and
+  CI must pass it;
+- before checks run, any test the builder changed or deleted is restored and the builder
+  is told.
+
+The QA run is metered as the `tester` role and logged as `ticket.tests_authored`. A
+failed run never blocks the build: it is logged as `ticket.tests_skipped` with the
+reason. Tests are written once per goal; editing the goal writes them again.
+
+An agent registered with the **QA engineer** type writes the tests when there is one.
+Otherwise `AGENT_TRACKER_TESTER_MODEL` or the ticket's own model does.
+`AGENT_TRACKER_TESTS_FIRST=0` turns this off, and `"tests_first": false` in a ticket's
+spec skips it for that ticket.
+
 The folder must be an existing, detectable project (Python, Node, Astro, Angular, Maven,
 Gradle, Rust, or Go), or contain an explicit `.agent-tracker.json` based on
 `.agent-tracker.example.json`. Its real package scripts/toolchain become the setup and

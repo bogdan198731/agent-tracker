@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover
     raise SystemExit('the DB-backed orchestrator needs: pip install "psycopg[binary]"')
 
 from . import (agent_profiles, backends, cancellation, context, dispatcher, marketplace,
-               pool, postmortem, rails, runners, sandbox)
+               pool, postmortem, rails, runners, sandbox, test_author)
 
 DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
 LIVE = os.environ.get("AGENT_TRACKER_LIVE") == "1"
@@ -290,11 +290,66 @@ def remaining_budget(cur, t: dict) -> dict:
     }
 
 
+def gate_copy(t: dict) -> dict:
+    """A copy of the ticket whose gate also holds the assigned agent's hooks and the
+    QA agent's acceptance tests. The stored contract itself is never rewritten."""
+    return with_gates(dict(t))
+
+
+def with_gates(job_ticket: dict) -> dict:
+    return test_author.apply(agent_profiles.apply_hooks(job_ticket))
+
+
 def prepare_job(cur, job_ticket: dict) -> None:
     """Everything a worker's ticket copy needs from the tick thread: the budget
-    that is left, and the assigned agent's hooks merged into its gate."""
+    that is left, and the assigned agent's hooks and authored tests in its gate."""
     attach_remaining_budget(cur, job_ticket)
-    agent_profiles.apply_hooks(job_ticket)
+    with_gates(job_ticket)
+
+
+def qa_route(cur) -> dict | None:
+    """A registered, active QA-type agent writes acceptance tests when there is one."""
+    cur.execute("""select id, model, reputation from agents
+                   where active and specialty = 'qa' order by id limit 1""")
+    row = cur.fetchone()
+    if row is None:
+        return None
+    rep = row["reputation"] or {}
+    route = {"agent_id": row["id"], "model": row["model"]}
+    if rep.get("base_url"):
+        route["endpoint"] = {"base": rep["base_url"], "price": rep.get("price_per_mtok")}
+    return route
+
+
+def prepare_tester(cur, job_ticket: dict) -> None:
+    prepare_job(cur, job_ticket)
+    job_ticket["execution"]["tester_route"] = qa_route(cur)
+
+
+def record_authored_tests(cur, t: dict, attempt: int, phase: str, outcome) -> dict:
+    """Meter the QA run and log what it produced. Returns the execution.tests record.
+    A failed QA run never blocks the build: it is recorded as skipped, visibly."""
+    tid = t["id"]
+    if phase == "error":
+        record_failed_spend(cur, tid, attempt, outcome, "tester")
+        record = test_author.skipped(t, outcome)
+        kind, payload, actor = "ticket.tests_skipped", {"reason": record["skipped"]}, "agent:qa"
+    else:
+        record_provider_failover(cur, tid, outcome)
+        cur.execute("select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int, 'tester')",
+                    (tid, attempt, int(outcome.get("tokens") or 0), float(outcome.get("usd") or 0),
+                     max(0, round(float(outcome.get("seconds") or 0)))))
+        cur.fetchone()   # over budget is enforced by the build step that follows
+        record = outcome["record"]
+        kind, actor = "ticket.tests_authored", f"agent:{record.get('agent') or 'qa'}"
+        payload = {"files": [item["path"] for item in record["files"]],
+                   "command": record["command"], "red_before_build": record["red_before_build"],
+                   "discarded": record.get("discarded") or [], "model": record.get("model"),
+                   **({"note": record["note"]} if record.get("note") else {})}
+    cur.execute("insert into events (ticket_id, kind, payload, actor) values (%s, %s, %s::jsonb, %s)",
+                (tid, kind, json.dumps(payload), actor))
+    print(f"  [{tid}] {kind}: {payload.get('reason') or ', '.join(payload['files'])}")
+    return record
 
 
 def attach_remaining_budget(cur, job_ticket: dict) -> None:
@@ -503,12 +558,26 @@ def advance(cur, t: dict) -> int:
         transition(cur, tid, "dispatched", "system:dispatcher", {"execution": routing})
 
     elif state == "queued":
-        try:
-            BACKEND.prepare_sandbox(agent_profiles.apply_hooks(dict(t)))  # worktree (live) / no-op (sim)
-        except Exception as e:  # a doomed prepare must escalate, not wedge the queue
-            transition(cur, tid, "sandbox_failed", "system:orchestrator",
-                       {"note": f"sandbox prepare failed: {e}"})
-            return 1
+        # Live git tickets first get acceptance tests from a separate QA agent. That
+        # run spans ticks, so the sandbox is prepared only once, before it starts.
+        live = getattr(BACKEND, "live", False)
+        write_tests = live and test_author.needed(t)
+        if not write_tests or POOL.status((tid, attempt, "tests")) == "absent":
+            try:
+                BACKEND.prepare_sandbox(gate_copy(t))  # worktree (live) / no-op (sim)
+            except Exception as e:  # a doomed prepare must escalate, not wedge the queue
+                transition(cur, tid, "sandbox_failed", "system:orchestrator",
+                           {"note": f"sandbox prepare failed: {e}"})
+                return 1
+        tests_update = {}
+        if write_tests:
+            phase, outcome = _pump(t, "tests", BACKEND.author_tests,
+                                   prepare=lambda jt: prepare_tester(cur, jt))
+            if phase == "running":
+                return 0                  # the QA agent is still writing tests
+            tests_update = {"tests": record_authored_tests(cur, t, attempt, phase, outcome)}
+        elif live:
+            test_author.enforce(t)        # a fresh worktree gets the recorded tests back
         # A fresh worktree discards stale feedback. A resumed conflicted/repaired
         # worktree keeps its concrete escalation evidence so the next agent knows
         # why the preserved sandbox needs attention before setup and CI run again.
@@ -520,7 +589,8 @@ def advance(cur, t: dict) -> int:
                    {"execution": {"attempt": attempt, "feedback": feedback,
                                   "resume_sandbox": False, "recovery_cycles": 0,
                                   "infra_retries": 0, "human_stopped": False,
-                                  "recovery_issue": None, "recovery_notes": None}})
+                                  "recovery_issue": None, "recovery_notes": None,
+                                  **tests_update}})
 
     elif state == "in_progress":
         phase, result = _pump(t, "build", BACKEND.build,
@@ -617,8 +687,7 @@ def advance(cur, t: dict) -> int:
                                  if result.get("incomplete") else "build complete")})
 
     elif state == "verifying":
-        phase, result = _pump(t, "checks", BACKEND.run_checks,
-                              prepare=agent_profiles.apply_hooks)
+        phase, result = _pump(t, "checks", BACKEND.run_checks, prepare=with_gates)
         if phase == "running":
             return 0                      # CI suite still running (off-thread)
         if phase == "error":
@@ -697,7 +766,7 @@ def advance(cur, t: dict) -> int:
     elif state == "merging":
         from . import sandbox as _sandbox
         try:
-            merge_result = BACKEND.merge(agent_profiles.apply_hooks(dict(t)))
+            merge_result = BACKEND.merge(gate_copy(t))
         except _sandbox.MergeConflict as e:
             # a sibling merged first — the HARNESS merges main into the worktree
             # (agents edit files, they don't run git) and the builder resolves the

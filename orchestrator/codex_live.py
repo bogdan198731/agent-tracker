@@ -427,6 +427,16 @@ def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
                      log=log, ticket_id=ticket["id"])
 
 
+def run_test_author(ticket: dict, worktree: str, model: str | None = None) -> dict:
+    from . import agents_live, sandbox as ticket_sandbox
+    log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
+                                         "tester-log")
+    prompt = agents_live.test_author_prompt(ticket, worktree) + _sandbox_verification_rule()
+    return run_codex(prompt, worktree, sandbox="workspace-write", model=model,
+                     timeout=agents_live.step_timeout(ticket, default_timeout()),
+                     log=log, ticket_id=ticket["id"])
+
+
 def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = None) -> dict:
     from . import agents_live, sandbox as ticket_sandbox
     log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),

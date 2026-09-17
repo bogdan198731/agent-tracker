@@ -94,6 +94,10 @@ test('board, feed, agents, queue and epics escape every data value', () => {
   const state = hostileState();
   state.events.push({seq: 9, ticket_id: null, kind: 'agent.hook_added', actor: 'human:ui', t: '1',
                      payload: {agent: EVIL, hook: {run: EVIL}}});
+  state.events.push({seq: 10, ticket_id: 'T-1', kind: 'ticket.tests_authored', actor: 'agent:qa', t: '1',
+                     payload: {files: [EVIL], command: [EVIL], red_before_build: false}});
+  state.events.push({seq: 11, ticket_id: 'T-1', kind: 'ticket.tests_skipped', actor: 'agent:qa', t: '1',
+                     payload: {reason: EVIL}});
   p.ctx.render(state);
   assertSafe(p.rendered());
 });
