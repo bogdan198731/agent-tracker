@@ -4,11 +4,13 @@ Verified against a local mock endpoint (no API key), proving a non-Claude agent
 can drive file edits + tests through the same runner contract the backend uses.
 """
 
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -208,6 +210,45 @@ class Dispatch(unittest.TestCase):
         self.assertIn("provider.failover", sql)
         self.assertEqual(params[0], "T-1")
         self.assertEqual(__import__("json").loads(params[1]), failover)
+
+    def test_unusable_backup_is_skipped_and_every_reason_is_reported(self):
+        # Claude out of quota -> a local model that cannot load (HTTP 500) -> Codex out
+        # of quota: the 500 must not end the chain, and the final error must not hide
+        # that the other providers were out of quota.
+        ticket = {**TICKET, "execution": {
+            "model": "claude-opus-5", "assignee": "claude-opus", "attempt": 1,
+            "provider_fallbacks": [
+                {"agent_id": "ollama", "model": "ollama/gpt-oss:20b",
+                 "endpoint": {"base": "http://127.0.0.1:11434/v1"}},
+                {"agent_id": "codex", "model": "codex"}]}}
+        broken = urllib.error.HTTPError("http://127.0.0.1:11434/v1/chat/completions", 500,
+                                        'Internal Server Error: tensor "blk.0" size overflow',
+                                        {}, None)
+        with mock.patch.dict(os.environ, {"AGENT_TRACKER_FALLBACK_MODEL": ""}), \
+             mock.patch("orchestrator.agents_live.run_builder",
+                        side_effect=RuntimeError("Claude usage limit reached")), \
+             mock.patch("orchestrator.runners._openai_agent", side_effect=broken), \
+             mock.patch("orchestrator.codex_live.run_builder",
+                        side_effect=RuntimeError("codex exec failed (exit 1): "
+                                                 "You've hit your usage limit")) as codex:
+            with self.assertRaises(RuntimeError) as caught:
+                runners.run_builder(ticket, "wt")
+        codex.assert_called_once()
+        message = str(caught.exception)
+        for reason in ("Claude usage limit reached", "size overflow", "hit your usage limit"):
+            self.assertIn(reason, message)
+
+    def test_http_errors_carry_the_providers_explanation(self):
+        body = io.BytesIO(b'{"error": {"message": "tensor \\"blk.0\\" size overflow"}}')
+        error = urllib.error.HTTPError("http://x/v1/chat/completions", 500,
+                                       "Internal Server Error", {}, body)
+        with mock.patch("orchestrator.runners.urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                runners._chat("ollama/gpt-oss:20b", [], [], "http://x/v1", None)
+        self.assertEqual(caught.exception.code, 500)               # status-based routing unchanged
+        self.assertIn('tensor "blk.0" size overflow', str(caught.exception))
+        self.assertTrue(runners.provider_server_failure(caught.exception))
+        self.assertFalse(runners.provider_capacity_failure(caught.exception))
 
 
 class PathSafety(unittest.TestCase):

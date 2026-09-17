@@ -147,7 +147,9 @@ create table agents (
   role       text not null,                        -- planner | gatekeeper | dispatcher | builder | reviewer | qa | triage | postmortem
   model      text not null,                        -- 'claude-sonnet-5', 'claude-opus-4-8', ...
   reputation jsonb not null default '{}'::jsonb,   -- calibration stats (section 8.1)
-  active     boolean not null default true
+  active     boolean not null default true,
+  specialty  text not null default 'generalist',  -- ui_designer | backend | ... (orchestrator/agent_profiles.py)
+  hooks      jsonb not null default '[]'::jsonb    -- operator commands merged into this agent's ticket gates
 );
 
 -- Codex is a built-in CLI-backed builder. Preserve any operator customization

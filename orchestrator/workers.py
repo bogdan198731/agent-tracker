@@ -88,6 +88,15 @@ def render_decisions(spec: dict) -> str:
         f"- {d['q']}: {d['a']}" for d in decisions)
 
 
+def _acceptance_line(item) -> str:
+    """One acceptance item as a command a worker can read (not a raw dict)."""
+    if not isinstance(item, dict):
+        return str(item)
+    if item.get("kind") == "review":
+        return f"review by {item.get('approver', 'reviewer')}"
+    return item.get("run") or str(item)
+
+
 def render_prompt(ticket: dict) -> str:
     """The ticket, serialized as the builder's entire world."""
     spec = ticket["spec"]
@@ -105,8 +114,17 @@ def render_prompt(ticket: dict) -> str:
         "## Non-goals (do NOT touch)",
         *(f"- {n}" for n in spec.get("non_goals", [])),
         "## Acceptance (all must pass; CI verifies, not you)",
-        *(f"- {a}" for a in ticket["acceptance"]),
+        *(f"- {_acceptance_line(item)}" for item in ticket["acceptance"]
+          if not isinstance(item, dict) or item.get("kind") != "setup"),
     ]
+    # Setup runs in the harness, never in the worker: worker_tools() grants Bash
+    # permissions only for verify-stage commands, so listing setup as acceptance
+    # used to send builders into denied `npm install` retries until max-turns.
+    setup = [item["run"] for item in ticket["acceptance"]
+             if isinstance(item, dict) and item.get("kind") == "setup" and item.get("run")]
+    if setup:
+        lines += ["## Environment (already prepared by the harness — do NOT run these)",
+                  *(f"- {cmd}" for cmd in setup)]
     decisions = render_decisions(spec)
     if decisions:
         lines.append(decisions)

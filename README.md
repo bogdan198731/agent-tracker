@@ -19,19 +19,21 @@ docker compose up -d
 python -m ui.server            # http://localhost:8000
 ```
 
-Open the page, click **Load demo** then **Run**, and watch seven tickets flow across the
+Open the page, choose **⋯ → Replace board with demo…** (it asks first, because loading the
+demo clears the board), then press **Run**, and watch seven tickets flow across the
 board in real time: a clean ship, a CI retry, a review bounce, a file conflict that
 serializes two tickets while a third runs in parallel, and an under-budgeted ticket that
-lands in the human queue with a one-click **resolve as human** button. Clicking the
-escalated ticket opens the **human gate**: edit the goal, files, difficulty, budget cap
-and attempts right in the detail modal, then **Save & re-queue** (the fleet takes another
-run at the fixed spec) or **Abandon** it for good. An abandoned ticket's sandbox is
+lands in the **Needs your decision** strip at the top of the page, with the reason it
+stopped and a one-click **resolve as human** button. Clicking it opens the ticket, which
+leads with why it's stuck and then the **human gate**: edit the goal, files, difficulty,
+budget cap and attempts, then **Save & re-queue** (the fleet takes another run at the
+fixed spec) or **Abandon ticket…** for good. An abandoned ticket's sandbox is
 archived, not leaked: leftover edits are committed, the branch head survives as an
 `archive/<ticket-id>` tag in the target repo, the worktree and `tickets/*` branch are
 removed, and a `sandbox.archived` event records it (the sweep is idempotent and also
 cleans sandboxes leaked by older abandons). Abandoning is never a silent wedge
 for the rest of the board: any ticket that depends on the abandoned one is escalated to
-the same human queue on the next sweep (an abandoned dependency can never become `done`,
+the same **Needs your decision** strip on the next sweep (an abandoned dependency can never become `done`,
 so waiting would be forever), and re-queueing such a dependent drops its dead links —
 logged as `ticket.dependency_dropped`. Every edit lands in the event log
 (`ticket.spec_edited`), and the same rule is enforced twice — the API refuses edits
@@ -39,13 +41,13 @@ outside `draft`/`escalated`, and a DB trigger freezes spec/acceptance in every o
 state, so the UI can't drift from the invariant. A stuck ticket says why in the same
 feed: failed spec lint lands as `ticket.lint_failed` and a dispatcher hold (file
 conflict or WIP limit) as `ticket.dispatch_held`, each logged once per distinct
-reason. The event feed,
+reason, and the ticket's detail view shows that reason above everything else. The event feed,
 spend meter, and builder-reputation bars update as it runs. The dashboard is a pure
 projection of the same tables the orchestrator writes — exactly what the design means by
 "the board is the events." Live runs (real Claude workers) started from the CLI show up
 here too.
 
-Add your own work with the **New task** form (title, goal, files, an optional **target
+Add your own work from **+ New → New task** (title, goal, files, an optional **target
 folder**, difficulty, an irreversible flag) — it POSTs to `/api/ticket`, which builds a
 lint-valid ticket in `draft`; the server rejects a task with no goal so it can't stall
 silently. `files` feeds the conflict-aware scheduler; `irreversible` forces a required
@@ -72,7 +74,7 @@ task per plain folder. Want isolation without touching git yourself? Tick **git 
 folder** on the form and the server runs `git init` + an initial commit for you, so the
 folder builds in the isolated worktree flow.
 
-Each draft/ready card has a **build live** button: it POSTs `/api/build?id=…`, which drives
+Open a draft or ready ticket and press **▶ build live**: it POSTs `/api/build?id=…`, which drives
 *that one ticket* through the **live** backend (real agents) into its folder — auction,
 build, CI gate, review, merge — while the sim board keeps working for everything else. It
 asks for confirmation first because it spends real model budget, and it's guarded so it
@@ -83,7 +85,7 @@ in flight, the detail view of any building ticket has a **⏹ stop** button: it 
 `human.stop_requested` event (the durable, auditable signal — it reaches builds owned by a
 CLI-launched orchestrator too) and kills the local runner's process tree, so the stop
 lands in seconds instead of at the step's timeout. The stopped ticket keeps its sandbox
-exactly as the agent left it and goes to the human queue, where **Save & re-queue**
+exactly as the agent left it and goes to **Needs your decision**, where **Save & re-queue**
 resumes it; no recovery agent is spawned on the way (a human said stop — the system
 spends nothing more).
 
@@ -94,8 +96,43 @@ KB rules the postmortem learned from it. It reads the same `events` / `spend_led
 plus the `runs/` transcripts, and auto-refreshes while open so you can watch a live build's
 timeline grow.
 
-Manage the fleet from the **Agents** panel: register a builder (id, model, and its
-marketplace bidding profile — optimism + per-difficulty cost) or remove one with the ×.
+The page is ordered by what needs a human. Escalated tickets sit in **Needs your
+decision** and blocked ones in **Recovering**, each card with its reason, above a stats
+row that leads with those two counts. The board below holds the pipeline; **done** and
+**abandoned** start collapsed to a count (click to open; the choice is remembered). On wide
+screens the board and the sidebar (live events, costs, agents) scroll independently, and
+the header chip says what the fleet is doing. **Replace board with demo…** and **Reset
+board…** live in the **⋯** menu and both confirm first, since each deletes every ticket.
+
+Manage the fleet on the **Agents** screen (header tab, or `#/agents`). It lists every
+registered agent with its type, reputation (actual cost ÷ bid, so 1.00 means accurate bids),
+hook count and delivery record; select one to change its type, add or remove hooks,
+calibrate it, or remove it. **+ Register agent** takes an id, a type, the model, an optional
+endpoint, and the marketplace bidding profile (optimism + per-difficulty cost). The board's
+sidebar keeps a live summary with a link to the screen. Every roster change is recorded in
+the event log (`agent.registered`, `agent.type_changed`, `agent.hook_added`,
+`agent.hook_removed`, `agent.removed`).
+
+- **Types** (`orchestrator/agent_profiles.py`): generalist, UI designer, frontend developer,
+  backend developer, QA engineer, DevOps engineer, technical writer. The type travels with
+  the ticket at dispatch and adds working instructions for that discipline to the builder
+  prompt, the same way for every provider lane. A ticket's detail view shows which type
+  built it, and the pin selector labels each agent with its type.
+- **Hooks** are commands the harness runs as extra gates on every ticket the agent builds.
+  A **Before work** hook runs like project setup (before the agent starts, and again before
+  checks); an **After each build** hook must pass alongside the ticket's acceptance checks,
+  so a failure retries with the output as feedback, then goes to recovery and escalation.
+  Agents cannot skip them, and a builder may reproduce its after-build hooks the same way
+  it reproduces acceptance commands. Each hook is one command, run without a shell in the
+  ticket's sandbox (no `&&`, pipes or redirects), with a timeout from 10 to 1800 seconds.
+  Hooks are snapshotted into the ticket when it is dispatched: editing an agent's hooks
+  or type applies from its next dispatch, and tickets already in flight keep the gates they
+  started with. They merge into the gate only on the copy handed to workers, so the ticket's
+  stored acceptance stays as the human wrote it.
+- Types and hooks apply when a ticket goes to a registered agent through the marketplace
+  auction or a pin. The default dispatch (marketplace off, no pin) uses the built-in
+  builder, which has neither.
+
 Flip the header **marketplace** toggle on, and tickets route through the reputation-weighted
 auction (§8.1) instead of a single default builder — your registered agents bid, the
 cheapest-adjusted-for-track-record wins, and each agent's reputation bar updates live as it
@@ -129,13 +166,14 @@ the default, non-marketplace mode.)
 | `orchestrator/migrate.py` | Idempotent migrations (`lint_rules`, spend roles, recovery transitions) for DBs created before a schema addition. |
 | `orchestrator/replay.py` | Workforce replay (design §8.6): replays a ticket corpus through the real state machine against two fleet configs and diffs the outcomes, with a rollout gate. |
 | `orchestrator/marketplace.py` | Marketplace dispatch (design §8.1): builders bid, the auctioneer awards by reputation-adjusted cost, reputation learns from actual-vs-bid. |
+| `orchestrator/agent_profiles.py` | Agent types (builder instructions per discipline) and hooks (operator commands merged into the assigned agent's ticket gates). |
 | `orchestrator/seed_sched.py` / `seed_learn.py` / `seed_agents.py` / `seed_market.py` | Seeds proving §8.5, §8.4, and §8.1 in the DB. |
 | `scheduling_demo.py` / `learning_demo.py` / `replay_demo.py` / `marketplace_demo.py` | Zero-cost in-memory visualizations of §8.5, §8.4, §8.6, §8.1. |
 | `toyrepo/` | The repo live mode works on: tiny calc library with unimplemented functions and failing tests that tickets exist to make pass. |
 | `runs/` | Transcripts per ticket/attempt/role, written by live mode. |
 | `launch.bat` / `launch.ps1` | One-click launcher: Docker Desktop up if needed → Postgres → deps → migrations → UI server → browser. |
 | `.github/workflows/tests.yml` | CI: the full unit suite on every push (Windows runner — the primary deployment; no database needed, the schema is pinned by `tests/test_schema_sync.py`). |
-| `ui/server.py` / `ui/index.html` | Real-time web dashboard (stdlib `http.server` + psycopg): a live projection of the board and event stream. Loopback-only, and cross-site browser requests are refused (a hostile page in your browser cannot POST `/api/build` — which spends real money — nor read the board via DNS rebinding; non-browser clients like curl are unaffected). Ships with a New task form, a Plan-an-epic form (planner agent), an Agents admin panel (register/remove builders, marketplace toggle), a Cost analytics panel (role split, $/shipped per agent, spendiest tickets), and controls to seed/run/reset a sim and resolve escalations (edit-and-requeue or abandon via the human gate in the detail modal). |
+| `ui/server.py` / `ui/index.html` | Real-time web dashboard (stdlib `http.server` + psycopg): a live projection of the board and event stream. Loopback-only, and cross-site browser requests are refused (a hostile page in your browser cannot POST `/api/build` — which spends real money — nor read the board via DNS rebinding; non-browser clients like curl are unaffected). Ships with a Needs-your-decision / Recovering attention strip, a **+ New** dialog (New task, and Plan an epic with the planner agent), an Agents admin panel (register/remove builders, marketplace toggle), a Cost analytics panel (role split, $/shipped per agent, spendiest tickets), and controls to seed/run/reset a sim and resolve escalations (edit-and-requeue or abandon via the human gate in the ticket detail view). |
 | `demo.py` | Zero-dependency in-memory walkthrough of all three lifecycle scenarios. |
 | `tests/` | Comprehensive unit coverage for the state machine, planner, run guard, dispatcher, postmortem, replay, context, marketplace, runners, calibration, Codex lane, pool, and sandbox — plus a sync test that pins the `allowed_transitions` seed in schema.sql (and migrate.py's additions) to `state_machine.TRANSITIONS`, so the two legality tables cannot drift. |
 
@@ -400,7 +438,7 @@ planning record (excluded from the build loop); its children flow through the fl
 the conflict-aware dispatcher parallelizes the independent ones and serializes the
 dependents via `blocked_by`.
 
-Use the **Plan an epic** panel in the UI, or `POST /api/epic {goal, repo?, stack?, git_init?,
+Use **+ New → Plan an epic** in the UI, or `POST /api/epic {goal, repo?, stack?, git_init?,
 max_tickets?, answers?}`. The decomposition is one LLM call (`runners.run_planner` —
 Claude CLI for `claude-*`, else any OpenAI-compatible endpoint via
 `AGENT_TRACKER_PLANNER_MODEL`); the insertion/validation is a pure function
@@ -498,7 +536,7 @@ tick applies the transition through `transition_ticket()` exactly as before. In 
 the executor is *inline* (steps finish in the same tick — runs are byte-for-byte unchanged);
 in live it is a thread pool sized to the WIP limit, and disjoint tickets build at once.
 
-The UI reflects this: several **build live** buttons can run concurrently (they share one
+The UI reflects this: several tickets' **▶ build live** runs can go concurrently (they share one
 live pool), and **build epic live** runs a whole plan's children through it at once; a
 simulated **Run** stays exclusive, since sim and live share the backend.
 

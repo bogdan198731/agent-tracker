@@ -21,7 +21,7 @@ python -m orchestrator.migrate        # only for DBs created before recent featu
 python -m ui.server                   # open http://localhost:8000
 ```
 
-**Cost note.** Everything on the *sim* rail (Load demo / Run) is $0. Anything
+**Cost note.** Everything on the *sim* rail (the demo board and **Run**) is $0. Anything
 labeled **live** runs real agents and spends real model budget — the Claude CLI
 uses your local login; OpenAI-compatible endpoints use the key from
 `AGENT_TRACKER_KEY_<AGENT_ID>` (keys never touch the database). A local Ollama or
@@ -32,25 +32,29 @@ model (see *Dry-running live mode* at the bottom).
 
 ## Stop 1 — meet the board ($0)
 
-Click **Load demo**, then **Run**. Seven simulated tickets flow draft → done in
+Choose **⋯ → Replace board with demo…** (it confirms first, because it clears the
+board), then press **Run**. Seven simulated tickets flow draft → done in
 real time: a clean ship, a CI retry, a review bounce, two tickets serialized on a
 file conflict while a third runs in parallel, and one under-budgeted ticket that
-lands in **escalated**. The board is a pure projection of the event log — nothing
+lands in **Needs your decision** at the top of the page. The board is a pure projection of the event log — nothing
 you see is UI state.
 
 ## Stop 2 — register and calibrate an agent
 
-In **Agents**, register a builder: an id, its model (e.g. `gpt-4o`, or an Ollama
-model), and optionally its endpoint base URL. The panel tells you which env var
-to set for its API key. Then press **cal** — the tracker runs one small benchmark
-build against the agent's real endpoint, grades it, and seeds its auction cost
-profile from the *measured* spend (a ✓ appears; hover the agent for the profile).
-Turn on **marketplace** so registered agents bid for tickets instead of using the
-default builder.
+Open the **Agents** tab and press **+ Register agent**: an id, a type (e.g. *UI
+designer* or *Backend developer*), its model (e.g. `gpt-4o`, or an Ollama model), and
+optionally its endpoint base URL. The screen tells you which env var to set for its API
+key. Select the agent to add hooks, for example an **After each build** hook
+`npm run lint`, which then gates every ticket it builds. Then press **Calibrate**: the
+tracker runs one small benchmark build against the agent's real endpoint, grades it,
+and seeds its auction cost profile from the *measured* spend (its calibration then
+reads **passed**). Turn on **marketplace** so registered agents bid for tickets instead
+of using the default builder; that is also what makes a ticket pick up the winning
+agent's type and hooks.
 
 ## Stop 3 — plan an epic (the interview)
 
-In **Plan an epic**, describe what you want built — e.g. *"build a small
+Open **+ New → Plan an epic** and describe what you want built — e.g. *"build a small
 calculator library with a CLI"* — and point **target folder** at the project
 directory (tick **git init** for isolated builds with history). Click
 **Decompose & plan**.
@@ -91,13 +95,15 @@ the five spendiest tickets (escalated ones glow orange).
 
 ## Stop 7 — when a ticket needs you
 
-The demo's D-4 escalates on a budget blowup. Click it: the **human gate** lets
-you fix the goal/files/difficulty, raise the cost cap or attempts, then **Save &
-re-queue** (the fleet takes another run) — or **Abandon**. Every edit is logged
-to the event stream (`ticket.spec_edited`). Quick path: the **resolve as human**
-button just raises the budget and re-queues.
+The demo's D-4 escalates on a budget blowup and appears in **Needs your decision**
+with the reason on its card. Click it: the ticket opens with why it's stuck, then
+the **human gate** lets you fix the goal/files/difficulty, raise the cost cap or
+attempts, then **Save & re-queue** (the fleet takes another run) — or **Abandon
+ticket…**. Every edit is logged to the event stream (`ticket.spec_edited`). Quick
+path: the **resolve as human** button on its card just raises the budget and
+re-queues.
 
-Then file follow-up work with **New task** — a bug ticket pointed at the same
+Then file follow-up work with **+ New → New task** — a bug ticket pointed at the same
 folder starts with the project's `CONTEXT.md` in its prompt, so the agent already
 knows the architecture, the decisions, and the known issues.
 

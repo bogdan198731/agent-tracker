@@ -26,6 +26,13 @@ with open(out + ".argv", "w", encoding="utf-8") as f:
 if os.environ.get("CODEX_STUB_FAIL"):
     print("fatal stub failure", file=sys.stderr)
     sys.exit(7)
+if os.environ.get("CODEX_STUB_QUOTA"):
+    print("ERROR codex_rmcp_client::oauth::refresh_transaction: error=failed to refresh "
+          "OAuth tokens for server cloudflare-api", file=sys.stderr)
+    limit = "You've hit your usage limit. Try again at Sep 19th, 2026 1:23 PM."
+    print(json.dumps({"type": "error", "message": limit}))
+    print(json.dumps({"type": "turn.failed", "error": {"message": limit}}))
+    sys.exit(1)
 if os.environ.get("CODEX_STUB_SLEEP"):
     time.sleep(float(os.environ["CODEX_STUB_SLEEP"]))
 if os.environ.get("CODEX_STUB_SANDBOX_FAIL"):
@@ -99,6 +106,47 @@ class Provider(unittest.TestCase):
                   "EVIDENCE: src/auth.py:8 - current branch bypasses authentication\n"
                   "VERDICT: changes")
         self.assertEqual(agents_live.parse_verdict(review), "changes")
+
+    def test_line_range_evidence_can_block(self):
+        # EPIC-2-10's real review cited ranges and was silently downgraded to approve
+        review = ("The subsystems are never wired into the game.\n"
+                  "EVIDENCE: src/index.ts:1-401 - the main scene never calls battle or save\n"
+                  "EVIDENCE: build.js:139–157 — only the dialogue modules are inlined\n"
+                  "VERDICT: changes")
+        self.assertEqual(agents_live.parse_verdict(review), "changes")
+        self.assertIn("line range", agents_live.reviewer_prompt(
+            {"id": "T", "title": "t", "spec": {"goal": "g"}}, "diff --git a/x b/x"))
+
+    def test_a_no_diff_attempt_passes_only_on_an_explicit_approval(self):
+        unsure = "I could not find the battle wiring anywhere."
+        self.assertEqual(agents_live.parse_verdict(unsure), "approve")          # a diff: lenient
+        for review in (unsure, unsure + "\nVERDICT: changes",
+                       "VERDICT: approve\nOn reflection it is missing.\nVERDICT: changes"):
+            self.assertEqual(agents_live.parse_verdict(review, explicit_approval=True), "changes")
+        self.assertEqual(agents_live.parse_verdict("Already wired.\nVERDICT: approve",
+                                                   explicit_approval=True), "approve")
+
+    def test_every_reviewer_lane_applies_the_no_diff_rule(self):
+        ticket = {"id": "T-1", "title": "wire it", "spec": {"goal": "g"},
+                  "acceptance": [], "execution": {"attempt": 1}}
+        unsure = {"text": "Could not verify the goal.", "usd": 0, "tokens": 1}
+        with mock.patch("orchestrator.agents_live.run_claude", return_value=unsure):
+            self.assertEqual(agents_live.run_reviewer(ticket, "wt", "")["verdict"], "changes")
+            self.assertEqual(agents_live.run_reviewer(
+                ticket, "wt", "diff --git a/x b/x\n+y")["verdict"], "approve")
+        with mock.patch("orchestrator.codex_live.run_codex", return_value=unsure):
+            self.assertEqual(codex_live.run_reviewer(ticket, "wt", "")["verdict"], "changes")
+        with mock.patch.dict(os.environ, {"AGENT_TRACKER_REVIEWER_MODEL": "ollama/qwen"}), \
+             mock.patch("orchestrator.runners._openai_agent", return_value=unsure):
+            self.assertEqual(runners.run_reviewer(ticket, "wt", "")["verdict"], "changes")
+
+    def test_builder_is_told_nobody_answers_questions(self):
+        ticket = {"id": "T-1", "title": "wire it", "acceptance": [],
+                  "spec": {"goal": "g", "constraints": [], "non_goals": [], "files": []},
+                  "execution": {"feedback": []}}
+        with mock.patch("orchestrator.context.for_prompt", return_value=""):
+            prompt = agents_live.builder_prompt(ticket)
+        self.assertIn("nobody reads or answers questions", prompt)
 
     def test_recovery_prompt_is_bounded_and_safe(self):
         ticket = {"id": "CX-R", "title": "recover", "spec": {
@@ -212,6 +260,16 @@ class ExecWrapper(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEX_STUB_FAIL": "1"}):
             with self.assertRaisesRegex(codex_live.CodexError, "exit 7"):
                 codex_live.run_codex("work", self.dir.name)
+
+    def test_usage_limit_in_the_event_stream_is_the_reported_reason(self):
+        # stderr holds only an unrelated MCP OAuth warning; the limit is in stdout events
+        with mock.patch.dict(os.environ, {"CODEX_STUB_QUOTA": "1"}):
+            with self.assertRaises(codex_live.CodexError) as caught:
+                codex_live.run_codex("work", self.dir.name)
+        message = str(caught.exception)
+        self.assertEqual(message.count("usage limit"), 1)        # error + turn.failed deduped
+        self.assertLess(message.index("usage limit"), message.index("cloudflare-api"))
+        self.assertTrue(runners.provider_capacity_failure(caught.exception))
 
     def test_access_denied_startup_has_actionable_error(self):
         denied = PermissionError(13, "Access is denied")

@@ -78,6 +78,29 @@ def choose_model(models: list[str]) -> str | None:
     return min(models, key=score)
 
 
+def _unloadable(model: str) -> str | None:
+    """Listed is not usable: a corrupt or incompatible download appears in
+    /api/tags yet fails every request. /api/show reads the model's metadata
+    without loading its weights, so it catches that cheaply."""
+    req = urllib.request.Request(api_base() + "/api/show", method="POST",
+                                 data=json.dumps({"model": model}).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            response.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", "replace")
+            detail = json.loads(body).get("error") or body
+        except (OSError, ValueError, AttributeError):
+            detail = exc.reason
+        return (f"model '{model}' is installed but cannot be loaded ({detail}); "
+                f"re-download it with `ollama pull {model}`")
+    except (OSError, ValueError):
+        return None   # reachability is the tags probe's call; don't flag a slow show
+    return None
+
+
 def health(force: bool = False, ttl: int = 60) -> dict:
     """Probe Ollama and report the installed models without loading one."""
     global _health_cache
@@ -101,7 +124,7 @@ def health(force: bool = False, ttl: int = 60) -> dict:
             elif not models:
                 error = "Ollama is running, but no models are installed"
             else:
-                error = None
+                error = _unloadable(selected) if selected else None
             result = {
                 "ok": error is None,
                 "base_url": openai_base(),

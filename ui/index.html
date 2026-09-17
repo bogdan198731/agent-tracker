@@ -13,6 +13,7 @@
     --green: #34d399; --red: #f87171; --orange: #fb923c;
     --slate: #94a3b8; --lime: #a3e635;
     --font-mono: "SF Mono", "Cascadia Code", Consolas, monospace;
+    color-scheme: dark;   /* native scrollbars and form controls match the dark UI */
   }
   * { box-sizing: border-box; }
   body {
@@ -26,17 +27,37 @@
     position: sticky; top: 0; z-index: 5; flex-wrap: wrap; row-gap: 8px;
   }
   header h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: .2px; white-space: nowrap; }
-  header button { white-space: nowrap; }
-  #btn-run { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
-  @media (max-width: 900px) { #btn-run { max-width: 170px; } }
+  header button, header summary { white-space: nowrap; }
+  /* what the fleet is doing right now; the Run button no longer carries status text */
+  .status { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 320px;
+            padding: 4px 11px 4px 9px; border: 1px solid var(--border); border-radius: 20px;
+            background: var(--panel2); font-size: 12px; color: var(--muted); }
+  .status span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 900px) { .status { max-width: 200px; } header h1 span { display: none; } }
   @media (max-width: 560px) {
     header { gap: 10px; padding: 10px 12px; }
     header h1 span { display: none; }
-    #btn-run { max-width: 150px; }
+    .status { max-width: 150px; }
   }
-  header h1 span { color: var(--muted); font-weight: 400; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green);
+  .dot { flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--green);
          box-shadow: 0 0 0 0 rgba(52,211,153,.5); animation: pulse 1.6s infinite; }
+  /* margin-left:auto keeps the menu at the right edge even when the header wraps,
+     so its right-aligned list never opens off the left side of the screen */
+  .menu { position: relative; margin-left: auto; }
+  .menu summary { list-style: none; cursor: pointer; padding: 5px 11px; border-radius: 7px;
+                  border: 1px solid var(--border); background: var(--panel2); font-size: 16px;
+                  line-height: 1.2; color: var(--text); user-select: none; }
+  .menu summary::-webkit-details-marker { display: none; }
+  .menu summary:hover, .menu[open] summary { background: #232a37; border-color: #38414f; }
+  .menu-list { position: absolute; right: 0; top: calc(100% + 6px); z-index: 10; min-width: 230px;
+               display: flex; flex-direction: column; gap: 4px; padding: 6px;
+               background: var(--panel2); border: 1px solid var(--border); border-radius: 9px;
+               box-shadow: 0 10px 30px rgba(0,0,0,.45); }
+  .menu-list button { text-align: left; width: 100%; background: transparent; border-color: transparent; }
+  .menu-list button:hover { background: #232a37; border-color: #38414f; }
+  .menu-list button.danger { background: transparent; border-color: transparent; color: #f0a5ad; }
+  .menu-list button.danger:hover { background: #43181d; border-color: #7a2b33; }
+  .menu-list small { display: block; color: var(--muted); font-size: 11px; margin-top: 1px; }
   @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(52,211,153,.45)} 70%{box-shadow:0 0 0 7px rgba(52,211,153,0)} 100%{box-shadow:0 0 0 0 rgba(52,211,153,0)} }
   .spacer { flex: 1; }
   button {
@@ -58,14 +79,50 @@
   .calok { color: var(--green); font-size: 11px; }
   .calbad { color: var(--red); font-size: 11px; }
   button:disabled { opacity: .5; cursor: default; }
+  /* a long model call in progress: the button stays readable and shows it is thinking */
+  .spinner { display: none; width: 11px; height: 11px; margin-right: 7px; vertical-align: -1px;
+             border: 2px solid rgba(255,255,255,.25); border-top-color: currentColor;
+             border-radius: 50%; animation: spin .8s linear infinite; }
+  button.busy .spinner { display: inline-block; }
+  button.busy:disabled { opacity: .8; cursor: progress; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: calp 1.2s ease-in-out infinite; } }
 
-  .stats { display: flex; gap: 10px; padding: 12px 18px; flex-wrap: wrap; }
+  .stats { display: flex; gap: 10px; padding: 0 0 12px; flex-wrap: wrap; }
   .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
-          padding: 9px 14px; min-width: 96px; }
+          padding: 9px 14px; min-width: 110px; }
   .stat .n { font-size: 20px; font-weight: 600; }
   .stat .l { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .stat .sub { font-size: 11px; color: var(--muted); margin-left: 6px; font-weight: 400; }
+  .stat.alert.orange { border-color: #7a4a1f; background: #231a12; }
+  .stat.alert.orange .n { color: var(--orange); }
+  .stat.alert.red { border-color: #6b2b30; background: #221416; }
+  .stat.alert.red .n { color: var(--red); }
 
-  #epics { display: flex; gap: 10px; padding: 0 18px 10px; flex-wrap: wrap; }
+  /* the attention strip: tickets that need a human, and tickets in recovery */
+  #attention { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; margin-bottom: 12px; }
+  #attention:empty { display: none; }
+  .attn-group { flex: 0 1 auto; min-width: 0; max-width: 100%; background: var(--panel);
+                border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px 10px; }
+  .attn-group.orange { border-color: #5c3a1c; }
+  /* contain: inline-size keeps header copy from widening the group beyond its cards */
+  .attn-h { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text);
+            font-weight: 600; margin: 0 2px 8px; contain: inline-size; white-space: nowrap; }
+  .attn-h .swatch { flex: 0 0 8px; width: 8px; height: 8px; border-radius: 2px; }
+  .attn-h .cnt { background: var(--panel2); border-radius: 20px; padding: 0 7px; font-size: 11px; font-weight: 400; }
+  .attn-hint { color: var(--muted); font-weight: 400; margin-left: 4px; min-width: 0;
+               overflow: hidden; text-overflow: ellipsis; }
+  .attn-cards { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; }
+  .acard { flex: 0 0 220px; background: var(--panel2); border: 1px solid var(--border);
+           border-left: 3px solid var(--gray); border-radius: 7px; padding: 8px 10px; cursor: pointer; }
+  .acard:hover { border-color: #38414f; }
+  .acard .ah { display: flex; align-items: center; gap: 6px; }
+  .acard .id { font-size: 12px; font-weight: 600; }
+  .acard .t { font-size: 12px; color: var(--text); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .acard .why { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.35;
+                display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+  #epics { display: flex; gap: 10px; padding: 0 0 12px; flex-wrap: wrap; }
   #epics:empty { display: none; }
   .epic { background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
           padding: 9px 12px; min-width: 260px; flex: 0 1 340px; cursor: pointer;
@@ -159,12 +216,31 @@
   .epicbtn:hover { background: #332a4d; }
   .epicbtn:disabled { opacity: .55; }
 
-  main { display: grid; grid-template-columns: minmax(0,1fr) 340px; gap: 14px; padding: 0 18px 24px; align-items: start; }
-  @media (max-width: 1080px) { main { grid-template-columns: 1fr; } .side { position: static !important; } }
-  .board { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 8px; min-width: 0; }
+  /* App shell: on wide screens the header stays put and the work area and the
+     sidebar scroll independently, so scrolling one never blanks the other. */
+  .shell { display: grid; grid-template-columns: minmax(0,1fr) 340px; gap: 14px; padding: 12px 18px 0; }
+  .work { min-width: 0; padding-bottom: 24px; }
+  .side { display: flex; flex-direction: column; gap: 14px; padding-bottom: 24px; }
+  @media (min-width: 1081px) {
+    body { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+    header { position: static; }
+    .shell { flex: 1; min-height: 0; }
+    .work, .side { overflow-y: auto; min-height: 0; }
+    .side { padding-right: 4px; }
+  }
+  @media (max-width: 1080px) { .shell { grid-template-columns: 1fr; } }
+  .board { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 8px; min-width: 0; align-items: flex-start; }
   .col { flex: 0 0 158px; background: var(--panel); border: 1px solid var(--border);
          border-radius: 10px; padding: 8px; min-height: 90px; }
-  .col.attn { background: #1a1518; }
+  /* done and abandoned collapse to a narrow rail with a count */
+  .col.rail { flex: 0 0 38px; min-height: 180px; padding: 10px 0; display: flex; flex-direction: column;
+              align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+  .col.rail:hover { border-color: #38414f; color: var(--text); background: var(--panel); }
+  .col.rail .swatch { width: 8px; height: 8px; border-radius: 2px; }
+  .col.rail .rail-l { writing-mode: vertical-rl; text-transform: uppercase; letter-spacing: .5px; }
+  .col.rail .cnt { background: var(--panel2); border-radius: 20px; padding: 0 6px; font-size: 11px; color: var(--text); }
+  .colbtn { background: transparent; border: none; color: var(--muted); padding: 0 4px; font-size: 14px; line-height: 1; }
+  .colbtn:hover { background: transparent; color: var(--text); }
   .col-h { display: flex; align-items: center; gap: 6px; font-size: 12px;
            text-transform: uppercase; letter-spacing: .4px; color: var(--muted);
            margin: 2px 4px 8px; }
@@ -190,14 +266,74 @@
   .resolve { font-size: 11px; padding: 2px 8px; margin-top: 6px; width: 100%;
              background: #3a2c12; border-color: #6b4f1e; color: var(--amber); }
   .resolve:hover { background: #4a380f; }
-  .livebtn { font-size: 11px; padding: 2px 8px; margin-top: 6px; width: 100%;
-             background: #2a2340; border-color: #4a3a6b; color: var(--purple); }
-  .livebtn:hover { background: #332a4d; }
+  .hbtn { font-size: 12px; padding: 4px 11px; }
+  .hbtn.live { background: #2a2340; border-color: #4a3a6b; color: var(--purple); }
+  .hbtn.live:hover { background: #332a4d; }
 
-  .side { display: flex; flex-direction: column; gap: 14px; position: sticky; top: 64px; }
   .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
   .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .5px;
-              color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+              color: var(--muted); margin: 0 0 10px; font-weight: 600;
+              display: flex; align-items: center; gap: 8px; }
+  .h2link { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 400;
+            color: var(--sky); text-decoration: none; }
+  .h2link:hover { text-decoration: underline; }
+
+  /* screens: the board and the agents admin screen share the header */
+  [hidden] { display: none !important; }
+  .views { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--border);
+           border-radius: 8px; background: var(--panel2); }
+  .views a { color: var(--muted); text-decoration: none; font-size: 13px; padding: 3px 12px; border-radius: 6px; }
+  .views a:hover { color: var(--text); }
+  .views a[aria-current="page"] { color: var(--text); background: #232a37; box-shadow: inset 0 0 0 1px #38414f; }
+  .agents-screen { padding: 16px 18px 24px; }
+  @media (min-width: 1081px) { .agents-screen { flex: 1; min-height: 0; overflow-y: auto; } }
+  .ascreen-head { display: flex; align-items: flex-start; gap: 16px; }
+  .ascreen-head h2 { font-size: 20px; margin: 0 0 4px; }
+  .ascreen-head .hint { margin: 0; max-width: 760px; font-size: 12.5px; }
+  .ascreen-head .hint b { color: var(--text); font-weight: 600; }
+  .ascreen-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+  #as-msg { margin: 6px 0 8px; }
+  .ascreen-grid { display: grid; grid-template-columns: minmax(0,1fr) 400px; gap: 14px; align-items: start; }
+  @media (max-width: 1080px) {
+    .ascreen-grid { grid-template-columns: 1fr; }
+    .ascreen-head { flex-direction: column; }
+    .ascreen-actions { margin-left: 0; }
+  }
+  .roster-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .roster-head form select { width: auto; margin: 0; }
+  .roster-row { width: 100%; display: grid; align-items: center; gap: 12px; text-align: left;
+                grid-template-columns: minmax(130px,1.3fr) 140px minmax(110px,1fr) 70px 110px;
+                padding: 10px 12px; margin-bottom: 6px; font-size: 12.5px; border-radius: 8px; }
+  .roster-row.selected { border-color: var(--sky); box-shadow: 0 0 0 1px rgba(56,189,248,.3); }
+  .rr-name { display: flex; flex-direction: column; min-width: 0; }
+  .rr-name b, .rr-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rr-model, .rr-hooks, .rr-perf { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+  .rr-rep { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+  .rr-rep .bar { flex: 1; height: 6px; background: #10141c; border-radius: 4px; overflow: hidden; position: relative; }
+  .rr-rep .bar i { position: absolute; top: 0; left: 0; bottom: 0; border-radius: 4px; }
+  @media (max-width: 760px) {
+    .roster-row { grid-template-columns: minmax(0,1fr) auto; }
+    .roster-row .rr-rep, .roster-row .rr-perf, .roster-row .rr-hooks { display: none; }
+  }
+  .type-badge { justify-self: start; font-size: 11px; padding: 2px 8px; border-radius: 20px; white-space: nowrap;
+                border: 1px solid #3a2f56; color: var(--purple); background: #1d1830; }
+  .agent-detail h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted);
+                     margin: 16px 0 6px; font-weight: 600; }
+  .ad-name { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 600; }
+  .ad-facts { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 4px 12px; font-size: 12.5px; margin: 10px 0 0; }
+  .ad-facts dt { color: var(--muted); }
+  .ad-facts dd { margin: 0; overflow-wrap: anywhere; }
+  .hook-group { margin-bottom: 10px; }
+  .hook-trigger { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+  .hook { display: flex; align-items: center; gap: 8px; padding: 5px 8px; margin-bottom: 4px;
+          border: 1px solid var(--border); border-radius: 6px; background: var(--panel2); }
+  .hook code { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
+  .hook-t { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .hook .xbtn { width: auto; }   /* beat form button {width:100%} */
+  .hook-form { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .hook-form-row { display: grid; grid-template-columns: minmax(0,1fr) 110px; gap: 8px; }
+  .modal.narrow { max-width: 520px; }
+  .dialog-title { font-size: 16px; margin: 0 36px 4px 0; }
   .feed { max-height: 340px; overflow-y: auto; }
   .ev { display: flex; gap: 8px; padding: 4px 0; font-size: 12px; border-bottom: 1px solid #1e232e; align-items: baseline; }
   .ev:last-child { border-bottom: none; }
@@ -209,11 +345,22 @@
   .ev .k.dim { color: var(--muted); }
   .ev.fresh { animation: flash 1s ease-out; }
   @keyframes flash { from { background: rgba(110,168,254,.16); } to { background: transparent; } }
-  .agent-row { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 12px; }
-  .agent-row .nm { flex: 0 0 66px; font-weight: 600; }
-  .agent-row .bar { flex: 1; height: 6px; background: #10141c; border-radius: 4px; overflow: hidden; position: relative; }
+  .hint { font-size: 11.5px; color: var(--muted); line-height: 1.4; margin: -4px 0 8px; }
+  .agent-row { padding: 7px 0; font-size: 12px; border-bottom: 1px solid #1e232e; }
+  .agent-row:last-child { border-bottom: none; }
+  .agent-row .ag-top, .agent-row .ag-bot { display: flex; align-items: center; gap: 8px; }
+  .agent-row .ag-bot { margin-top: 5px; }
+  .agent-row .nm { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+                   color: var(--text); text-decoration: none; }
+  .agent-row a.nm:hover { color: var(--sky); text-decoration: underline; }
+  .agent-row .bar { flex: 0 0 110px; height: 6px; background: #10141c; border-radius: 4px; overflow: hidden; position: relative; }
   .agent-row .bar i { position: absolute; top: 0; left: 0; bottom: 0; background: var(--green); border-radius: 4px; }
-  .agent-row .rp { flex: 0 0 auto; color: var(--muted); width: 34px; text-align: right; }
+  .agent-row .rp { flex: 0 0 auto; color: var(--text); font-variant-numeric: tabular-nums; }
+  .agent-row .calst { margin-left: auto; font-size: 11px; color: var(--muted); }
+  .agent-row .calst.ok { color: var(--green); }
+  .agent-row .calst.bad { color: var(--red); }
+  .agent-row .calst.run { color: var(--purple); animation: calp 1.2s ease-in-out infinite; }
+  .agent-row.untrusted .bar i { opacity: .3; }
   .empty { color: var(--faint); font-size: 12px; font-style: italic; }
   form input, form textarea, form select {
     width: 100%; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
@@ -252,6 +399,27 @@
   .modal h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted);
               margin: 16px 0 8px; font-weight: 600; }
   .mhead { display: flex; align-items: center; gap: 10px; padding-right: 36px; }  /* clear the × */
+  .mhead .hbtn { margin-left: auto; }
+  /* why a ticket is stuck — shown before any decision is asked for */
+  .callout { border: 1px solid var(--border); border-left: 3px solid var(--gray); border-radius: 8px;
+             background: var(--panel2); padding: 9px 12px; margin: 4px 0 6px; }
+  .callout.orange { border-left-color: var(--orange); background: #211a14; }
+  .callout.red { border-left-color: var(--red); background: #211618; }
+  .callout.slate { border-left-color: var(--slate); }
+  .callout.sky { border-left-color: var(--sky); }
+  .callout-t { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); font-weight: 600; }
+  .callout-b { font-size: 13.5px; color: var(--text); margin-top: 3px; line-height: 1.45; }
+  .callout details { margin: 8px 0 0; }
+  .gate-actions { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+  .gate-actions button { width: auto; }
+  .gate-actions .primary { padding: 7px 18px; }
+  button.danger.quiet { background: transparent; border-color: transparent; font-size: 12px; padding: 5px 9px; }
+  button.danger.quiet:hover { background: #43181d; border-color: #7a2b33; }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin: 0 36px 14px 0; }
+  .tab { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0;
+         padding: 7px 12px; color: var(--muted); font-size: 13px; margin-bottom: -1px; }
+  .tab:hover { background: transparent; color: var(--text); }
+  .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--sky); }
   .mid { font-size: 15px; font-weight: 600; }
   .mstate { font-size: 11px; padding: 2px 9px; border-radius: 20px; background: var(--panel2);
             border: 1px solid var(--border); color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
@@ -280,54 +448,162 @@
 </head>
 <body>
 <header>
-  <div class="dot" id="dot"></div>
-  <h1>Agent Tracker <span>· live board</span></h1>
+  <h1>Agent Tracker</h1>
+  <nav class="views" aria-label="Screens">
+    <a href="#/" id="nav-board" aria-current="page">Board</a>
+    <a href="#/agents" id="nav-agents">Agents</a>
+  </nav>
+  <div class="status" id="status"><span class="dot" id="dot"></span><span id="status-text">connecting…</span></div>
   <div class="spacer"></div>
   <label class="toggle" title="Route tickets through the marketplace auction so registered agents compete for them">
     <input type="checkbox" id="mkt"> marketplace
   </label>
-  <button id="btn-demo">Load demo</button>
-  <button id="btn-run" class="primary">Run</button>
-  <button id="btn-reset">Reset</button>
+  <button id="btn-new" class="primary" onclick="openNew()">+ New</button>
+  <button id="btn-run" title="Advance simulated tickets (tickets with a target folder need a live build)">Run</button>
+  <details class="menu" id="more">
+    <summary aria-label="More board actions" title="More board actions">⋯</summary>
+    <div class="menu-list">
+      <button id="btn-demo" class="danger">Replace board with demo…<small>clears every ticket first</small></button>
+      <button id="btn-reset" class="danger">Reset board…<small>deletes all tickets, events and runs</small></button>
+    </div>
+  </details>
 </header>
 
-<div class="stats" id="stats"></div>
-<div id="epics"></div>
-
-<main>
+<div class="shell" id="board-screen">
+<section class="work">
+  <div id="attention"></div>
+  <div class="stats" id="stats"></div>
+  <div id="epics"></div>
   <div class="board" id="board"></div>
-  <div class="side">
+</section>
+<aside class="side">
     <div class="panel">
-      <h2>Plan an epic</h2>
-      <form onsubmit="return false">
-        <textarea id="ep-goal" placeholder="Epic — e.g. build a calculator library with add, subtract, and a CLI that uses both" oninput="resetEpQs()"></textarea>
-        <div class="pickrow">
-          <input id="ep-repo" placeholder="Target folder (optional)">
-          <button class="browse" onclick="pickFolder('ep-repo', this)" title="Browse for a folder">browse</button>
-        </div>
-        <select id="ep-stack" onchange="resetEpQs()" title="Auto-detect existing projects; select a type when the folder is new or empty">
-          <option value="">auto-detect existing project</option>
-          <option value="planner">new project — planner decides stack</option>
-          <option value="astro">new Astro project</option>
-          <option value="angular">new Angular project</option>
-          <option value="node">new Node project</option>
-          <option value="python">new Python project</option>
-          <option value="rust">new Rust project</option>
-          <option value="go">new Go project</option>
-          <option value="maven">new Maven project</option>
-          <option value="gradle">new Gradle project</option>
-        </select>
-        <div id="ep-qs"></div>
-        <div class="row3">
-          <label class="fld">max tickets<input id="ep-max" type="number" min="1" max="20" value="6"></label>
-          <label class="chk" style="margin-top:14px"><input type="checkbox" id="ep-git"> git init</label>
-        </div>
-        <button class="primary" id="ep-plan-btn" onclick="planEpic()">Decompose &amp; plan</button>
-        <div class="msg" id="ep-msg"></div>
-      </form>
+      <h2>Live events</h2>
+      <div class="feed" id="feed"></div>
     </div>
     <div class="panel">
-      <h2>New task</h2>
+      <h2>Cost analytics</h2>
+      <div id="costs"><div class="empty">no spend recorded yet</div></div>
+    </div>
+    <div class="panel">
+      <h2>Agents <a class="h2link" href="#/agents">Manage agents →</a></h2>
+      <div class="hint">Reputation is actual cost ÷ bid: 1.00 means the agent bids accurately; above 1 it costs more than it quotes.</div>
+      <div id="agents"></div>
+    </div>
+</aside>
+</div>
+
+<section class="agents-screen" id="agents-screen" hidden>
+  <div class="ascreen-head">
+    <div>
+      <h2>Agents</h2>
+      <p class="hint">The registered builders that bid for and build tickets. An agent's
+        <b>type</b> gives it working instructions for its discipline. Its <b>hooks</b> are
+        commands the harness runs as extra gates on every ticket it builds. Both apply when a
+        ticket goes to the agent through the marketplace auction or a pin.</p>
+    </div>
+    <div class="ascreen-actions">
+      <button id="ag-ollama" onclick="addOllama()"
+        title="Detect Ollama on this machine and register an installed coding model">Detect Ollama</button>
+      <button class="primary" onclick="openRegister()">+ Register agent</button>
+    </div>
+  </div>
+  <div class="msg" id="as-msg"></div>
+  <div class="ascreen-grid">
+    <div class="panel">
+      <div class="roster-head">
+        <form onsubmit="return false"><select id="ag-filter" onchange="renderAgentsScreen()" aria-label="Filter by type">
+          <option value="">All types</option>
+        </select></form>
+        <span id="roster-count" class="hint"></span>
+      </div>
+      <div id="agent-roster"></div>
+    </div>
+    <div class="panel agent-detail">
+      <div id="agent-detail"></div>
+      <form onsubmit="return false" id="agent-editor" hidden>
+        <h3>Type</h3>
+        <select id="ad-type" onchange="saveAgentType()" aria-label="Agent type"></select>
+        <div class="hint" id="ad-type-desc"></div>
+        <div class="msg" id="ad-msg"></div>
+        <h3>Hooks</h3>
+        <div id="agent-hooks"></div>
+        <div class="hook-form">
+          <div class="hook-form-row">
+            <label class="fld">when<select id="hk-when" onchange="describeTrigger()"></select></label>
+            <label class="fld">timeout (s)<input id="hk-timeout" type="number" min="10" max="1800" value="300"></label>
+          </div>
+          <label class="fld">command<input id="hk-run" placeholder="e.g. npm run lint -- --max-warnings 0"></label>
+          <div class="hint" id="hk-when-desc"></div>
+          <div class="hint">One command per hook, run without a shell in the ticket's sandbox (no &amp;&amp;, pipes or redirects).</div>
+          <button class="primary" onclick="addHook()">Add hook</button>
+          <div class="msg" id="hk-msg"></div>
+        </div>
+        <h3>Actions</h3>
+        <div class="gate-actions">
+          <button onclick="calSelected()" title="Benchmark this agent: one real build against its endpoint seeds its cost profile">Calibrate</button>
+          <span class="spacer"></span>
+          <button class="danger quiet" onclick="removeSelected()">Remove agent…</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</section>
+
+<div class="modal-bg" id="register-modal" onclick="closeRegister()">
+  <div class="modal narrow" onclick="event.stopPropagation()">
+    <button class="modal-x" onclick="closeRegister()" aria-label="close">&times;</button>
+    <h2 class="dialog-title">Register agent</h2>
+    <div class="hint">The agent bids in the marketplace auction and can be pinned to tickets. Its API key is never stored: set the environment variable shown after registering.</div>
+    <form onsubmit="return false">
+      <label class="fld">id<input id="ag-id" placeholder="e.g. ui-designer-1" maxlength="40"></label>
+      <label class="fld">type<select id="ag-type"></select></label>
+      <label class="fld">model<input id="ag-model" placeholder="Model" list="ag-models"></label>
+      <datalist id="ag-models">
+        <option value="codex"></option>
+        <option value="claude-opus-4-8"></option>
+        <option value="claude-sonnet-5"></option>
+        <option value="claude-haiku-4-5-20251001"></option>
+        <option value="gpt-4o"></option>
+        <option value="ollama/gpt-oss:20b"></option>
+        <option value="ollama/qwen3-coder"></option>
+        <option value="ollama/qwen2.5-coder"></option>
+      </datalist>
+      <label class="fld">endpoint<input id="ag-base" placeholder="Endpoint URL (blank for Claude/Codex CLI)" list="ag-bases"></label>
+      <datalist id="ag-bases">
+        <option value="https://api.openai.com/v1"></option>
+        <option value="https://openrouter.ai/api/v1"></option>
+        <option value="http://localhost:11434/v1"></option>
+      </datalist>
+      <div class="hint">Bidding profile: how much it underbids (optimism) and what each difficulty really costs.</div>
+      <div class="row3">
+        <label class="fld">optimism<input id="ag-opt" type="number" step="0.1" min="0.1" max="1" value="1.0"></label>
+        <label class="fld">easy $<input id="ag-easy" type="number" step="0.01" min="0" value="0.05"></label>
+        <label class="fld">med $<input id="ag-med" type="number" step="0.01" min="0" value="0.10"></label>
+        <label class="fld">hard $<input id="ag-hard" type="number" step="0.01" min="0" value="0.15"></label>
+      </div>
+      <div class="gate-actions"><button class="primary" onclick="addAgent()">Register agent</button></div>
+      <div class="msg" id="ag-msg"></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="modal" onclick="closeTicket()">
+  <div class="modal" onclick="event.stopPropagation()">
+    <button class="modal-x" onclick="closeTicket()" aria-label="close">&times;</button>
+    <div id="modal-body"></div>
+  </div>
+</div>
+
+<div class="modal-bg" id="new-modal" onclick="closeNew()">
+  <div class="modal" onclick="event.stopPropagation()">
+    <button class="modal-x" onclick="closeNew()" aria-label="close">&times;</button>
+    <div class="tabs" role="tablist">
+      <button class="tab" id="tab-task" role="tab" onclick="showNewTab('task')">New task</button>
+      <button class="tab" id="tab-epic" role="tab" onclick="showNewTab('epic')">Plan an epic</button>
+    </div>
+    <div id="new-task" role="tabpanel">
+      <div class="hint">One ticket: a goal, an optional folder, and a difficulty. It starts in draft and runs once it passes spec lint.</div>
       <form onsubmit="return false">
         <input id="nt-title" placeholder="Title" maxlength="80">
         <textarea id="nt-goal" placeholder="Goal — what does done look like?" oninput="resetNtQs()"></textarea>
@@ -360,59 +636,35 @@
         <div class="msg" id="nt-msg"></div>
       </form>
     </div>
-    <div class="panel">
-      <h2>Live events</h2>
-      <div class="feed" id="feed"></div>
-    </div>
-    <div class="panel">
-      <h2>Cost analytics</h2>
-      <div id="costs"><div class="empty">no spend recorded yet</div></div>
-    </div>
-    <div class="panel">
-      <h2>Agents</h2>
-      <div id="agents"></div>
-      <form onsubmit="return false" class="mt">
-        <input id="ag-id" placeholder="New agent id (e.g. gpt-builder)" maxlength="40">
-        <input id="ag-model" placeholder="Model" list="ag-models">
-        <datalist id="ag-models">
-          <option value="codex"></option>
-          <option value="claude-opus-4-8"></option>
-          <option value="claude-sonnet-5"></option>
-          <option value="claude-haiku-4-5-20251001"></option>
-          <option value="gpt-4o"></option>
-          <option value="ollama/gpt-oss:20b"></option>
-          <option value="ollama/qwen3-coder"></option>
-          <option value="ollama/qwen2.5-coder"></option>
-        </datalist>
-        <input id="ag-base" placeholder="Endpoint URL (blank for Claude/Codex CLI)" list="ag-bases">
-        <datalist id="ag-bases">
-          <option value="https://api.openai.com/v1"></option>
-          <option value="https://openrouter.ai/api/v1"></option>
-          <option value="http://localhost:11434/v1"></option>
-        </datalist>
-        <div class="row3">
-          <label class="fld">optimism<input id="ag-opt" type="number" step="0.1" min="0.1" max="1" value="1.0"></label>
-          <label class="fld">easy $<input id="ag-easy" type="number" step="0.01" min="0" value="0.05"></label>
-          <label class="fld">med $<input id="ag-med" type="number" step="0.01" min="0" value="0.10"></label>
-          <label class="fld">hard $<input id="ag-hard" type="number" step="0.01" min="0" value="0.15"></label>
+    <div id="new-epic" role="tabpanel" hidden>
+      <div class="hint">A larger goal: the planner asks what it needs decided, then splits it into dependent tickets that build in parallel where they can.</div>
+      <form onsubmit="return false">
+        <textarea id="ep-goal" placeholder="Epic — e.g. build a calculator library with add, subtract, and a CLI that uses both" oninput="resetEpQs()"></textarea>
+        <div class="pickrow">
+          <input id="ep-repo" placeholder="Target folder (optional)">
+          <button class="browse" onclick="pickFolder('ep-repo', this)" title="Browse for a folder">browse</button>
         </div>
-        <button class="primary" onclick="addAgent()">Register agent</button>
-        <button id="ag-ollama" onclick="addOllama()"
-          title="Detect Ollama on this machine and register an installed coding model">Detect Ollama</button>
-        <div class="msg" id="ag-msg"></div>
+        <select id="ep-stack" onchange="resetEpQs()" title="Auto-detect existing projects; select a type when the folder is new or empty">
+          <option value="">auto-detect existing project</option>
+          <option value="planner">new project — planner decides stack</option>
+          <option value="astro">new Astro project</option>
+          <option value="angular">new Angular project</option>
+          <option value="node">new Node project</option>
+          <option value="python">new Python project</option>
+          <option value="rust">new Rust project</option>
+          <option value="go">new Go project</option>
+          <option value="maven">new Maven project</option>
+          <option value="gradle">new Gradle project</option>
+        </select>
+        <div id="ep-qs"></div>
+        <div class="row3">
+          <label class="fld">max tickets<input id="ep-max" type="number" min="1" max="20" value="6"></label>
+          <label class="chk" style="margin-top:14px"><input type="checkbox" id="ep-git"> git init</label>
+        </div>
+        <button class="primary" id="ep-plan-btn" onclick="planEpic()"><span class="spinner" aria-hidden="true"></span><span id="ep-plan-label">Decompose &amp; plan</span></button>
+        <div class="msg" id="ep-msg" role="status"></div>
       </form>
     </div>
-    <div class="panel">
-      <h2>Human queue</h2>
-      <div id="hq"></div>
-    </div>
-  </div>
-</main>
-
-<div class="modal-bg" id="modal" onclick="closeTicket()">
-  <div class="modal" onclick="event.stopPropagation()">
-    <button class="modal-x" onclick="closeTicket()" aria-label="close">&times;</button>
-    <div id="modal-body"></div>
   </div>
 </div>
 
@@ -426,11 +678,28 @@ const ATTN = [["blocked","var(--red)"],["escalated","var(--orange)"],["abandoned
 const AGENTY = new Set(["in_progress","verifying","in_review"]);
 let prev = {}, prevSeq = 0, running = false, openDetailId = null, openEpicId = null;
 const SCOLOR = Object.fromEntries(STATES.concat(ATTN));
+const stateColor = s => Object.hasOwn(SCOLOR, s) ? SCOLOR[s] : "var(--gray)";
+// Blocked and escalated tickets are lifted out of the columns into the attention
+// strip, so the board is the pipeline plus abandoned.
+const BOARD_COLS = STATES.concat([["abandoned","var(--gray)"]]);
+const COLLAPSIBLE = new Set(["done","abandoned"]);
+let collapsed = new Set(COLLAPSIBLE);
+try {
+  const saved = JSON.parse(localStorage.getItem("agent-tracker.collapsed"));
+  if(Array.isArray(saved)) collapsed = new Set(saved.filter(s=>COLLAPSIBLE.has(s)));
+} catch(e) {}
+let lastState = null;
 
 const $ = s => document.querySelector(s);
 async function api(path, method="GET"){
-  const r = await fetch(path,{method});                     // rejects if the server is down
-  return r.json().catch(()=>({ok:false, error:"HTTP "+r.status}));
+  // A stalled read must fail rather than hang, because the poll loop waits for it.
+  // Writes get no timeout: the folder picker and planner calls legitimately take minutes.
+  const ctl = method==="GET" ? new AbortController() : null;
+  const timer = ctl ? setTimeout(()=>ctl.abort(), 15000) : null;
+  try {
+    const r = await fetch(path,{method, signal: ctl?.signal});   // rejects if the server is down
+    return r.json().catch(()=>({ok:false, error:"HTTP "+r.status}));
+  } finally { if(timer) clearTimeout(timer); }
 }
 
 const esc = s => (s==null?"":String(s)).replace(/[&<>"']/g,
@@ -451,15 +720,40 @@ function setHTML(el, html){
 }
 
 function render(d){
-  // stats
+  lastState = d;
   const t = d.tickets||[]; const byState = {};
   for(const tk of t){ (byState[tk.state]=byState[tk.state]||[]).push(tk); }
+  const count = s => (byState[s]||[]).length;
   const inflight = t.filter(x=>["queued","in_progress","verifying","in_review","approved","merging"].includes(x.state)).length;
+
+  // attention strip — tickets waiting on a human, then tickets a recovery agent is repairing
+  const notes = new Map((d.human_queue||[]).map(h=>[h.id, h.note]));
+  const acard = (tk, color, why, action="") => `<div class="acard" style="border-left-color:${color}" onclick="openTicket(${jsArg(tk.id)})">
+      <div class="ah"><span class="id">${esc(tk.id)}</span>${tk.assignee?`<span class="badge agent">${esc(tk.assignee)}</span>`:""}</div>
+      <div class="t" title="${esc(tk.title||"")}">${esc(tk.title||"")}</div>
+      <div class="why">${esc(why)}</div>${action}</div>`;
+  const group = (tone, title, hint, cards) => cards.length ? `<div class="attn-group ${tone}">
+      <div class="attn-h"><span class="swatch" style="background:var(--${tone})"></span>${title}<span class="cnt">${cards.length}</span><span class="attn-hint" title="${hint}">${hint}</span></div>
+      <div class="attn-cards">${cards.join("")}</div></div>` : "";
+  setHTML($("#attention"),
+    group("orange", "Needs your decision", "open one to re-queue or abandon it",
+      (byState.escalated||[]).map(tk => acard(tk, "var(--orange)",
+        tk.stopped ? "Stopped by a human — the sandbox is preserved" : (notes.get(tk.id) || "escalated for a human decision"),
+        `<button class="resolve" onclick="event.stopPropagation();resolve(${jsArg(tk.id)})">resolve as human</button>`)))
+    + group("red", "Recovering", "escalates if the repair fails",
+      (byState.blocked||[]).map(tk => acard(tk, "var(--red)", tk.issue || "a recovery agent is working on it"))));
+
+  // stats — what needs a human first
+  const spend = +d.spend_total||0, shipped = count("done");
+  const tile = (n, l, tone="", sub="") => `<div class="stat${tone?" alert "+tone:""}"><div class="n">${esc(n)}${
+    sub?`<span class="sub">${esc(sub)}</span>`:""}</div><div class="l">${l}</div></div>`;
   setHTML($("#stats"), [
-    ["tickets", t.length], ["in flight", inflight],
-    ["done", (byState.done||[]).length], ["escalated", (byState.escalated||[]).length],
-    ["spend", "$"+(+d.spend_total||0).toFixed(2)], ["events", d.counts?.events||0],
-  ].map(([l,n])=>`<div class="stat"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`).join(""));
+    tile(count("escalated"), "needs you", count("escalated") ? "orange" : ""),
+    tile(count("blocked"), "recovering", count("blocked") ? "red" : ""),
+    tile(inflight, "in flight"),
+    tile(shipped, "shipped", "", `of ${t.length}`),
+    tile("$"+spend.toFixed(2), "spend", "", shipped ? `$${(spend/shipped).toFixed(2)} per shipped` : ""),
+  ].join(""));
 
   // epics strip — plan progress + one-click fleet build
   setHTML($("#epics"), (d.epics||[]).map(ep=>{
@@ -476,11 +770,12 @@ function render(d){
     </div>`;
   }).join(""));
 
-  // board
-  const cols = STATES.concat(ATTN);
-  setHTML($("#board"), cols.map(([s,c])=>{
+  // board — the pipeline; done and abandoned stay a count until opened
+  setHTML($("#board"), BOARD_COLS.map(([s,c])=>{
     const items = (byState[s]||[]);
-    const attn = ["blocked","escalated","abandoned"].includes(s);
+    if(COLLAPSIBLE.has(s) && collapsed.has(s))
+      return `<button class="col rail" onclick="toggleCol('${s}')" title="Show ${label(s)} tickets" aria-label="Show ${items.length} ${label(s)} ticket${items.length===1?"":"s"}">
+        <span class="swatch" style="background:${c}"></span><span class="rail-l">${label(s)}</span><span class="cnt">${items.length}</span></button>`;
     const cards = items.map(tk=>{
       const moved = prev[tk.id] && prev[tk.id]!==tk.state ? " moved":"";
       const bld = (d.building||[]).includes(tk.id) ? " building":"";
@@ -489,15 +784,14 @@ function render(d){
       const att = tk.attempt && +tk.attempt>1 ? `<span class="badge">try ${esc(tk.attempt)}</span>`:"";
       const diff = tk.difficulty ? `<span class="badge">${esc(tk.difficulty)}</span>`:"";
       const par = tk.parent_id ? `<span class="badge">${esc(tk.parent_id)}</span>`:"";
-      const res = s==="escalated" ? `<button class="resolve" onclick="event.stopPropagation();resolve(${jsArg(tk.id)})">resolve as human</button>`:"";
-      const live = (s==="draft"||s==="ready") ? `<button class="livebtn" onclick="event.stopPropagation();buildLive(${jsArg(tk.id)})" title="Run a real agent build in this ticket's folder — uses your model budget">build live</button>`:"";
       return `<div class="card${moved}${bld}" style="border-left-color:${c}" onclick="openTicket(${jsArg(tk.id)})">
         <div class="id">${esc(tk.id)}</div><div class="t">${esc(tk.title||"")}</div>
-        <div class="meta">${asg}${pin}${att}${diff}${par}</div>${res}${live}</div>`;
+        <div class="meta">${asg}${pin}${att}${diff}${par}</div></div>`;
     }).join("") || `<div class="empty">—</div>`;
-    return `<div class="col${attn?" attn":""}">
+    const fold = COLLAPSIBLE.has(s) ? `<button class="colbtn" onclick="toggleCol('${s}')" title="Collapse" aria-label="Collapse ${label(s)}">‹</button>` : "";
+    return `<div class="col">
       <div class="col-h"><span class="swatch" style="background:${c}"></span>${label(s)}
-        <span class="cnt">${items.length}</span></div>${cards}</div>`;
+        <span class="cnt">${items.length}</span>${fold}</div>${cards}</div>`;
   }).join(""));
   prev = Object.fromEntries(t.map(x=>[x.id,x.state]));
 
@@ -508,14 +802,21 @@ function render(d){
     const kind = String(e.kind);
     let kc = ""; if(kind==="budget.exhausted")kc="b"; else if(kind.startsWith("budget"))kc="dim";
     else if(kind.startsWith("kb"))kc="kb";
-    else if(kind.startsWith("bid")||kind==="provider.failover")kc="bid"; else if(kind.startsWith("human"))kc="human";
+    else if(kind.startsWith("bid")||kind==="provider.failover")kc="bid";
+    else if(kind.startsWith("human")||kind.startsWith("agent."))kc="human";   // roster changes are human actions
     let detail = kind;
+    const p = e.payload||{};
     if(kind==="ticket.state_changed" && e.payload) detail = `${e.payload.from} -> ${e.payload.to}`;
+    else if(kind==="agent.registered") detail = `agent registered (${typeLabel(p.specialty)})`;
+    else if(kind==="agent.type_changed") detail = `type: ${typeLabel(p.from)} -> ${typeLabel(p.to)}`;
+    else if(kind==="agent.hook_added") detail = `hook added: ${p.hook?.run||""}`;
+    else if(kind==="agent.hook_removed") detail = `hook removed: ${p.hook?.run||""}`;
+    else if(kind==="agent.removed") detail = "agent removed";
     else if(kind==="bid.awarded" && e.payload) detail = `awarded ${e.payload.winner} ($${e.payload.bid})`;
     else if(kind==="provider.failover" && e.payload) detail =
       `${e.payload.role||"agent"} failover: ${e.payload.from?.provider||"?"} -> ${e.payload.to?.provider||"?"}`;
     return `<div class="ev${fresh}"><span class="time">${esc(e.t)}</span>
-      <span class="tk">${esc(e.ticket_id||"")}</span><span class="k ${kc}">${esc(detail)}</span></div>`;
+      <span class="tk">${esc(e.ticket_id||p.agent||"")}</span><span class="k ${kc}">${esc(detail)}</span></div>`;
   }).join("") || `<div class="empty">no events yet — load a demo</div>`);
   if(evs.length) prevSeq = evs[0].seq;
 
@@ -535,19 +836,21 @@ function render(d){
     if(tc.easy!=null) tip += `\ncost profile: easy $${tc.easy} · med $${tc.medium} · hard $${tc.hard}`;
     if(cal.status==="done") tip += `\ncalibrated ${cal.at}: ${cal.passed?"PASSED":"FAILED"} · $${cal.usd} · ${cal.tokens} tok · ${cal.seconds}s`;
     else if(cal.status==="error") tip += `\ncalibration failed: ${cal.error||""}`;
-    const calBtn = cal.status==="running"
-      ? `<span class="calspin" title="benchmark running against this agent's endpoint">cal…</span>`
-      : `<button class="calbtn" onclick="calAgent(${jsArg(a.id)})"
-           title="Benchmark this agent: one real build against its endpoint seeds its cost profile">cal</button>`;
-    const mark = cal.status==="done" ? (cal.passed?` <span class="calok" title="calibration passed">✓</span>`
-                                                  :` <span class="calbad" title="calibration failed">✗</span>`) : "";
-    const healthMark = ch ? (ch.ok ? ` <span class="calok" title="${healthName} ready">●</span>`
-                                         : ` <span class="calbad" title="${esc(ch.error||healthName+' unavailable')}">●</span>`) : "";
-    return `<div class="agent-row"><span class="nm" title="${esc(tip)}">${esc(a.id)}${mark}${healthMark}</span>
-      <span class="bar"><i style="width:${pct}%;background:${col}"></i></span>
-      <span class="rp">${rep.toFixed(2)}</span>${calBtn}
-      <button class="xbtn" onclick="delAgent(${jsArg(a.id)})" aria-label="remove ${esc(a.id)}">&times;</button></div>`;
-  }).join("") || `<div class="empty">no agents — add one below</div>`);
+    const calState = cal.status==="running" ? `<span class="calst run">calibrating…</span>`
+      : cal.status==="done" ? (cal.passed ? `<span class="calst ok">calibrated</span>`
+                                         : `<span class="calst bad">calibration failed</span>`)
+      : cal.status==="error" ? `<span class="calst bad">calibration error</span>`
+      : `<span class="calst">not calibrated</span>`;
+    // a reputation bar must not look healthy for an agent that failed its benchmark
+    const untrusted = (cal.status==="done" && !cal.passed) || cal.status==="error";
+    const healthMark = ch ? (ch.ok ? `<span class="calok" title="${healthName} ready">●</span>`
+                                   : `<span class="calbad" title="${esc(ch.error||healthName+' unavailable')}">●</span>`) : "";
+    // administration lives on the Agents screen; the board keeps a live summary
+    return `<div class="agent-row${untrusted?" untrusted":""}">
+      <div class="ag-top"><a class="nm" href="#/agents" onclick="selectAgent(${jsArg(a.id)})" title="${esc(tip)}">${esc(a.id)}</a>${healthMark}<span class="spacer"></span><span class="type-badge">${esc(typeLabel(a.specialty))}</span></div>
+      <div class="ag-bot"><span class="bar" title="reputation ${rep.toFixed(2)}"><i style="width:${pct}%;background:${col}"></i></span>
+        <span class="rp">${rep.toFixed(2)}</span>${calState}</div></div>`;
+  }).join("") || `<div class="empty">no agents yet — register one on the Agents screen</div>`);
 
   const oh = d.health?.ollama;
   const ob = $("#ag-ollama");
@@ -564,20 +867,23 @@ function render(d){
     }
   }
 
+  renderAgentsScreen(d);
+
   if(document.activeElement !== $("#mkt")) $("#mkt").checked = !!d.market;
 
-  // human queue
-  setHTML($("#hq"), (d.human_queue||[]).map(h=>
-    `<div class="ev"><span class="tk">${esc(h.id)}</span><span class="k">${esc(h.title||"")}</span></div>`
-  ).join("") || `<div class="empty">nothing waiting</div>`);
-
+  // header status chip — what the fleet is doing; the Run button stays a plain action
+  const live = d.building||[];
+  const status = d.running_label==="run" ? "simulation running" : live.length ? `building ${live.join(", ")}` : "idle";
+  $("#status-text").textContent = status;
+  $("#status").title = status;
+  $("#dot").style.background = live.length ? "var(--purple)" : d.running ? "var(--sky)" : "var(--green)";
   $("#btn-run").disabled = d.running;
-  $("#btn-run").textContent = d.running ? (d.running_label && d.running_label!=="run" ? d.running_label+"…" : "Running…") : "Run";
-  $("#dot").style.background = d.running ? "var(--sky)" : "var(--green)";
-  $("#dot").title = d.running_label || "";
+  $("#btn-run").textContent = d.running ? "Running…" : "Run";
 }
 
 function renderCosts(a){
+  lastAnalytics = a;
+  renderAgentsScreen();         // its per-agent delivery numbers come from analytics
   if(!a || !a.totals || !a.totals.usd){ setHTML($("#costs"), `<div class="empty">no spend recorded yet</div>`); return; }
   const t = a.totals;
   const tot = `<div class="ctot">
@@ -615,7 +921,8 @@ async function tickPoll(){
        render(d); }
   catch(e){  // server down/restarting: freeze visibly, not silently
     $("#dot").style.background = "var(--red)";
-    $("#dot").title = "server unreachable — is ui/server.py running?";
+    $("#status-text").textContent = "disconnected — is ui/server.py running?";
+    $("#status").title = "server unreachable — is ui/server.py running?";
     document.title = "⚠ Agent Tracker (disconnected)";
     return;
   }
@@ -646,7 +953,56 @@ window.openEpic = async id => {
   $("#modal").scrollTop = 0;
 };
 window.closeTicket = () => { openDetailId = null; openEpicId = null; $("#modal").classList.remove("show"); };
-document.addEventListener("keydown", e => { if(e.key==="Escape") closeTicket(); });
+window.openNew = (tab="task") => {
+  $("#new-modal").classList.add("show");
+  $("#new-modal").scrollTop = 0;
+  showNewTab(tab);
+};
+window.closeNew = () => { $("#new-modal").classList.remove("show"); };
+window.showNewTab = tab => {
+  for(const name of ["task","epic"]){
+    document.getElementById("tab-"+name).setAttribute("aria-selected", String(name===tab));
+    document.getElementById("new-"+name).hidden = name!==tab;
+  }
+  document.getElementById(tab==="epic" ? "ep-goal" : "nt-title").focus();
+};
+window.toggleCol = s => {
+  if(collapsed.has(s)) collapsed.delete(s); else collapsed.add(s);
+  try { localStorage.setItem("agent-tracker.collapsed", JSON.stringify([...collapsed])); } catch(e) {}
+  if(lastState) render(lastState);
+};
+document.addEventListener("keydown", e => {
+  if(e.key==="Escape"){ closeTicket(); closeNew(); closeRegister(); $("#more").open = false; }
+});
+document.addEventListener("click", e => {
+  const menu = $("#more");
+  if(menu.open && !menu.contains(e.target)) menu.open = false;
+});
+
+// Why a ticket is not moving, from its own event log — shown before any decision.
+function stuckReason(t, events){
+  const ex = t.execution||{}, sp = t.spec||{};
+  const latest = match => { for(let i=events.length-1; i>=0; i--) if(match(events[i])) return events[i]; return null; };
+  const noteInto = to => latest(e=>e.kind==="ticket.state_changed" && e.payload && e.payload.to===to && e.payload.note)?.payload.note;
+  if(t.state==="escalated") return {tone:"orange", title:"Why it needs you",
+    headline: ex.human_stopped ? "Stopped by a human. The sandbox is preserved; re-queue to resume from it."
+                               : (noteInto("escalated") || "Escalated for a human decision."),
+    detail: ex.recovery_notes || ex.recovery_issue || ""};
+  if(t.state==="blocked") return {tone:"red", title:"Recovery in progress",
+    headline: noteInto("blocked") || String(ex.recovery_issue||"").split("\n")[0]
+              || "A recovery agent is repairing this ticket.", detail: ex.recovery_issue || ""};
+  if(t.state==="draft"){
+    if(sp.ui_review_pending) return {tone:"slate", title:"Held in draft",
+      headline:"A UI decision is pending: record a visual direction or confirm no UI changes below.", detail:""};
+    const problems = latest(e=>e.kind==="ticket.lint_failed")?.payload?.problems;
+    if(Array.isArray(problems) && problems.length) return {tone:"slate", title:"Held in draft", headline: problems.join(" · "), detail:""};
+  }
+  if(t.state==="ready"){
+    const reason = latest(e=>e.kind==="ticket.dispatch_held")?.payload?.reason;
+    if(reason) return {tone:"sky", title:"Waiting to dispatch", headline: reason, detail:""};
+  }
+  return null;
+}
 
 function renderDetail(d, preserveScroll=true){
   if(!d || d.error){ setHTML($("#modal-body"), `<div class="empty">${esc((d&&d.error)||"error")}</div>`); return; }
@@ -664,7 +1020,9 @@ function renderDetail(d, preserveScroll=true){
   }));
   const t = d.ticket, sp = t.spec||{}, ex = t.execution||{}, spend = d.spend||{cap:0,total:0,rows:[]};
   const meta = [];
-  if(ex.assignee) meta.push("by "+esc(ex.assignee));
+  if(ex.assignee) meta.push("by "+esc(ex.assignee)
+    + (ex.specialty && ex.specialty!=="generalist" ? " · "+esc(typeLabel(ex.specialty)) : ""));
+  if((ex.hooks||[]).length) meta.push(esc((ex.hooks||[]).length)+" agent hook"+((ex.hooks||[]).length===1?"":"s"));
   else if(sp.agent) meta.push("pinned &rarr; "+esc(sp.agent));
   if(ex.model) meta.push(esc(ex.model));
   if(ex.attempt) meta.push("attempt "+esc(ex.attempt));
@@ -699,7 +1057,7 @@ function renderDetail(d, preserveScroll=true){
 
   const bud = t.budget||{};
   const gate = (t.state!=="draft" && t.state!=="escalated") ? "" : `
-    <h3>${t.state==="escalated" ? "Human gate — fix it, then re-queue or abandon" : "Edit spec (pre-flight)"}</h3>
+    <h3>${t.state==="escalated" ? "Your decision — adjust the spec if needed, then re-queue" : "Edit the spec before it runs"}</h3>
     <form onsubmit="return false" class="gate">
       <textarea id="ed-goal">${esc(sp.goal||"")}</textarea>
       ${sp.ui_review_pending ? `<label class="fld">UI review pending — required before execution
@@ -717,21 +1075,37 @@ function renderDetail(d, preserveScroll=true){
       <label class="fld" title="Pin a registered agent to build this ticket — outranks the marketplace auction and the default dispatch">agent
         <select id="ed-agent">
           <option value="">auto — marketplace / default builder</option>
-          ${(d.agents||[]).map(a=>`<option value="${esc(a)}"${a===sp.agent?" selected":""}>${esc(a)}</option>`).join("")}
+          ${(d.agents||[]).map(a=>`<option value="${esc(a)}"${a===sp.agent?" selected":""}>${esc(a)}${
+            d.agent_types?.[a] ? " — "+esc(d.agent_types[a]) : ""}</option>`).join("")}
         </select>
       </label>
       ${t.state==="escalated"
-        ? `<div class="row">
+        ? `<div class="gate-actions">
              <button class="primary" onclick="saveTicket(${jsArg(t.id)},true)">Save &amp; re-queue</button>
-             <button class="danger" onclick="abandonTicket(${jsArg(t.id)})">Abandon</button></div>`
-        : `<button class="primary" onclick="saveTicket(${jsArg(t.id)},false)">Save changes</button>`}
+             <span class="spacer"></span>
+             <button class="danger quiet" onclick="abandonTicket(${jsArg(t.id)})">Abandon ticket…</button></div>`
+        : `<div class="gate-actions"><button class="primary" onclick="saveTicket(${jsArg(t.id)},false)">Save changes</button></div>`}
       <div class="msg" id="ed-msg"></div>
     </form>`;
 
+  const color = stateColor(t.state);
+  const headAction = ["in_progress","verifying","in_review","blocked"].includes(t.state)
+    ? `<button class="hbtn danger" onclick="stopTicket(${jsArg(t.id)})" title="Stop the agent working on this ticket. The sandbox is preserved as-is and the ticket goes to the human queue.">⏹ stop</button>`
+    : (t.state==="draft" || t.state==="ready")
+      ? `<button class="hbtn live" onclick="buildLive(${jsArg(t.id)})" title="Run a real agent build in this ticket's folder — uses your model budget">▶ build live</button>`
+      : "";
+  const reason = stuckReason(t, d.events||[]);
+  const callout = !reason ? "" : `<div class="callout ${reason.tone}"><div class="callout-t">${reason.title}</div>
+      <div class="callout-b">${esc(reason.headline)}</div>
+      ${reason.detail ? `<details><summary>Full recovery report</summary><pre>${esc(reason.detail)}</pre></details>` : ""}</div>`;
+
   const html = `
     <div class="mhead"><span class="mid">${esc(t.id)}</span>
-      <span class="mstate">${esc(label(t.state))}</span>${d.building?`<span class="mstate" style="color:var(--purple)">building…</span>`:""}${["in_progress","verifying","in_review","blocked"].includes(t.state)?`<button class="danger" style="margin-left:auto" onclick="stopTicket(${jsArg(t.id)})" title="Stop the agent working on this ticket. The sandbox is preserved as-is and the ticket goes to the human queue.">⏹ stop</button>`:""}</div>
+      <span class="mstate" style="color:${color};border-color:${color}">${esc(label(t.state))}</span>${d.building?`<span class="mstate" style="color:var(--purple)">building…</span>`:""}${headAction}</div>
     <div class="mtitle">${esc(t.title||"")}</div>
+    ${callout}
+    ${gate}
+    <h3>Contract</h3>
     <div class="mrow">${meta.map(m=>`<span class="mstate">${m}</span>`).join(" ")}</div>
     <div class="mrow"><b>goal</b>${esc(sp.goal||"")}</div>
     ${(sp.decisions||[]).map(decision=>`<div class="mrow"><b>${esc(decision.q)}</b>${esc(decision.a)}</div>`).join("")}
@@ -741,7 +1115,6 @@ function renderDetail(d, preserveScroll=true){
     ${files?`<div class="mrow"><b>files</b>${files}</div>`:""}
     ${nong?`<div class="mrow"><b>non-goals</b>${nong}</div>`:""}
     <div class="mrow"><b>acceptance</b>${acc}</div>
-    ${gate}
     <h3>Budget — $${spend.total.toFixed(4)} of $${spend.cap.toFixed(2)}</h3>
     <div class="mbar"><i class="${over}" style="width:${pct}%"></i></div>${spendRows}
     <h3>Timeline</h3><div class="mtl">${timeline}</div>
@@ -834,6 +1207,7 @@ function renderEpicGraph(d){
 }
 let epQs = null, ntQs = null; // null = the planner has not inspected this prompt
 let ntBusy = false, ntGoalVersion = 0, ntInterview = null;
+let epBusy = false, epGoalVersion = 0;
 const UI_LAYOUTS = new Set(["dashboard","sidebar","landing","editorial","cards","workspace"]);
 
 function renderQuestionSet(qs, targetId, prefix, clearFn){
@@ -956,11 +1330,21 @@ window.pickFolder = async (inputId, btn) => {
   finally { btn.disabled = false; btn.textContent = "browse"; }
 };
 
-window.resetEpQs = () => {   // editing the goal makes shown questions stale
+// A planner call can take a minute: lock the button and show it is thinking until it settles.
+function setPlanButton(busy, label){
+  const btn = document.getElementById("ep-plan-btn");
+  btn.disabled = busy;
+  btn.classList.toggle("busy", busy);
+  if(busy) btn.setAttribute("aria-busy", "true"); else btn.removeAttribute("aria-busy");
+  document.getElementById("ep-plan-label").textContent = label;
+}
+
+window.resetEpQs = () => {   // editing the goal makes shown questions, and any reply in flight, stale
+  epGoalVersion++;
   if(!epQs) return;
   epQs = null;
   document.getElementById("ep-qs").innerHTML = "";
-  document.getElementById("ep-plan-btn").textContent = "Decompose & plan";
+  if(!epBusy) setPlanButton(false, "Decompose & plan");
 };
 
 window.resetNtQs = () => {
@@ -978,47 +1362,200 @@ window.planEpic = async () => {
   const g = id => document.getElementById(id);
   const goal = g("ep-goal").value.trim();
   const msg = g("ep-msg");
+  if(epBusy) return;   // the button is locked while the planner works; this also absorbs a double click
   if(!goal){ msg.className="msg err"; msg.textContent="epic goal required"; return; }
-
-  if(!epQs){   // stage 1: the planner reads the epic and asks what it needs decided
-    msg.className="msg"; msg.textContent="the planner is reading your epic…";
-    const r = await fetch("/api/epic/questions", {method:"POST", headers:{"Content-Type":"application/json"},
-                                                  body: JSON.stringify({goal})});
-    const j = await r.json().catch(()=>({error:"server error"}));
-    if(!j.ok){ msg.className="msg err"; msg.textContent = j.error || "the planner could not read the epic"; return; }
-    if((j.questions||[]).length){
-      epQs = j.questions;
-      renderEpQs();
-      g("ep-plan-btn").textContent = "Plan with these decisions";
-      msg.className="msg";
-      const uiChoice = epQs.find(q=>q.kind==="ui_template");
-      msg.textContent = uiChoice
-        ? `choose one of ${uiChoice.options.length} UI templates, review the other decisions, then plan`
-        : epQs.length + " question(s) — keep the suggestions or edit them, then plan";
-      return;
+  epBusy = true;
+  const goalVersion = epGoalVersion;
+  try {
+    if(!epQs){   // stage 1: the planner reads the epic and asks what it needs decided
+      setPlanButton(true, "Thinking…");
+      msg.className="msg"; msg.textContent="the planner is reading your epic…";
+      const r = await fetch("/api/epic/questions", {method:"POST", headers:{"Content-Type":"application/json"},
+                                                    body: JSON.stringify({goal})});
+      const j = await r.json().catch(()=>({error:"server error"}));
+      if(goalVersion !== epGoalVersion){
+        msg.className="msg"; msg.textContent="the epic changed while the planner was reading it — plan again";
+        return;
+      }
+      if(!j.ok){ msg.className="msg err"; msg.textContent = j.error || "the planner could not read the epic"; return; }
+      if((j.questions||[]).length){
+        epQs = j.questions;
+        renderEpQs();
+        msg.className="msg";
+        const uiChoice = epQs.find(q=>q.kind==="ui_template");
+        msg.textContent = uiChoice
+          ? `choose one of ${uiChoice.options.length} UI templates, review the other decisions, then plan`
+          : epQs.length + " question(s) — keep the suggestions or edit them, then plan";
+        return;
+      }
+      // no questions: the epic was specific enough — plan straight away
     }
-    // no questions: the epic was specific enough — plan straight away
-  }
 
-  const answers = collectQuestionAnswers(epQs, "ep");
-  msg.className="msg"; msg.textContent="planning… a planner agent is decomposing this into tickets";
-  const body = { goal, repo: g("ep-repo").value.trim(),
-                 stack: g("ep-stack").value, git_init: g("ep-git").checked,
-                 max_tickets: +g("ep-max").value||6, answers };
-  const r = await fetch("/api/epic", {method:"POST", headers:{"Content-Type":"application/json"},
-                                      body: JSON.stringify(body)});
-  const j = await r.json().catch(()=>({error:"server error"}));
-  if(j.ok){ msg.className="msg ok";
-            msg.textContent = "planned "+j.epic+(j.stack?" as "+j.stack:"")+" → "+j.tickets.length+" tickets: "+j.tickets.join(", ");
-            g("ep-goal").value=""; g("ep-repo").value=""; g("ep-stack").value="";
-            g("ep-git").checked=false;
-            resetEpQs(); tickPoll(); }
-  else { msg.className="msg err"; msg.textContent = j.error || "planning failed"; }
+    const answers = collectQuestionAnswers(epQs, "ep");
+    setPlanButton(true, "Planning…");
+    msg.className="msg"; msg.textContent="planning… a planner agent is decomposing this into tickets";
+    const body = { goal, repo: g("ep-repo").value.trim(),
+                   stack: g("ep-stack").value, git_init: g("ep-git").checked,
+                   max_tickets: +g("ep-max").value||6, answers };
+    const r = await fetch("/api/epic", {method:"POST", headers:{"Content-Type":"application/json"},
+                                        body: JSON.stringify(body)});
+    const j = await r.json().catch(()=>({error:"server error"}));
+    if(j.ok){ msg.className="msg ok";
+              msg.textContent = "planned "+j.epic+(j.stack?" as "+j.stack:"")+" → "+j.tickets.length+" tickets: "+j.tickets.join(", ");
+              if(goalVersion === epGoalVersion){   // keep anything typed while it was planning
+                g("ep-goal").value=""; g("ep-repo").value=""; g("ep-stack").value="";
+                g("ep-git").checked=false;
+                resetEpQs();
+              }
+              tickPoll(); }
+    else { msg.className="msg err"; msg.textContent = j.error || "planning failed"; }
+  } catch(e) {
+    msg.className="msg err"; msg.textContent="could not reach the planner — check the server connection";
+  } finally {
+    epBusy = false;
+    setPlanButton(false, epQs ? "Plan with these decisions" : "Decompose & plan");
+  }
 };
+// ---- agents screen -----------------------------------------------------------
+let selectedAgent = null, lastAnalytics = null, catalogFilled = false, detailShownFor = null;
+
+function typeLabel(key){
+  const found = (lastState?.agent_catalog?.specialties||[]).find(s=>s.id===(key||"generalist"));
+  return found ? found.label : String(key||"generalist").replace(/_/g," ");
+}
+
+// The screen follows the URL, so Back/Forward and bookmarks work.
+function showScreen(){
+  const agents = location.hash === "#/agents";
+  $("#board-screen").hidden = agents;
+  $("#agents-screen").hidden = !agents;
+  for(const [id, on] of [["#nav-board", !agents], ["#nav-agents", agents]]){
+    if(on) $(id).setAttribute("aria-current", "page"); else $(id).removeAttribute("aria-current");
+  }
+}
+window.addEventListener("hashchange", showScreen);
+showScreen();
+
+function fillCatalog(cat){
+  // Selects hold what the admin is editing, so their options are written once.
+  if(catalogFilled || !(cat.specialties||[]).length) return;
+  catalogFilled = true;
+  const types = cat.specialties.map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("");
+  $("#ad-type").innerHTML = types;
+  $("#ag-type").innerHTML = types;
+  $("#ag-filter").innerHTML = `<option value="">All types</option>` + types;
+  $("#hk-when").innerHTML = (cat.hook_triggers||[]).map(h=>`<option value="${esc(h.id)}">${esc(h.label)}</option>`).join("");
+  describeTrigger();
+}
+
+window.describeTrigger = () => {
+  const trigger = (lastState?.agent_catalog?.hook_triggers||[]).find(h=>h.id===$("#hk-when").value);
+  $("#hk-when-desc").textContent = trigger ? trigger.description : "";
+};
+
+function renderAgentsScreen(d = lastState){
+  if(!d) return;
+  const cat = d.agent_catalog || {specialties: [], hook_triggers: []};
+  fillCatalog(cat);
+  const agents = d.agents || [];
+  if(!agents.some(a=>a.id===selectedAgent)) selectedAgent = agents.length ? agents[0].id : null;
+  const filter = $("#ag-filter").value || "";
+  const shown = agents.filter(a=>!filter || (a.specialty||"generalist")===filter);
+  const delivery = new Map(((lastAnalytics||{}).agents||[]).map(x=>[x.agent, x]));
+  const repBar = a => {
+    const rep = +a.rep || 1, pct = Math.max(6, Math.min(100, 100/rep));
+    const col = rep<=1.15 ? "var(--green)" : rep<=2 ? "var(--amber)" : "var(--red)";
+    return `<span class="bar"><i style="width:${pct}%;background:${col}"></i></span><span>${rep.toFixed(2)}</span>`;
+  };
+  const plural = (n, word) => `${n} ${word}${n===1?"":"s"}`;
+
+  $("#roster-count").textContent = filter ? `${shown.length} of ${plural(agents.length, "agent")}` : plural(agents.length, "agent");
+  setHTML($("#agent-roster"), shown.map(a=>{
+    const hooks = (a.hooks||[]).length, done = delivery.get(a.id);
+    const on = a.id===selectedAgent;
+    return `<button class="roster-row${on?" selected":""}" onclick="selectAgent(${jsArg(a.id)})" aria-pressed="${on}"
+      aria-label="${esc(`${a.id}, ${typeLabel(a.specialty)}, reputation ${(+a.rep||1).toFixed(2)}, ${hooks ? plural(hooks, "hook") : "no hooks"}`)}">
+      <span class="rr-name"><b>${esc(a.id)}</b><span class="rr-model">${esc(a.model)}</span></span>
+      <span class="type-badge">${esc(typeLabel(a.specialty))}</span>
+      <span class="rr-rep" title="reputation: actual cost ÷ bid">${repBar(a)}</span>
+      <span class="rr-hooks">${hooks ? plural(hooks, "hook") : "no hooks"}</span>
+      <span class="rr-perf">${done ? `${esc(done.shipped)} of ${esc(done.worked)} shipped` : "no builds yet"}</span>
+    </button>`;
+  }).join("") || `<div class="empty">${agents.length ? "no agents of this type" : "no agents yet — register one"}</div>`);
+
+  const a = agents.find(x=>x.id===selectedAgent);
+  $("#agent-editor").hidden = !a;
+  if(detailShownFor !== selectedAgent){      // a result message belongs to the agent it was about
+    detailShownFor = selectedAgent;
+    for(const id of ["ad-msg", "hk-msg"]){ const m = document.getElementById(id); m.className = "msg"; m.textContent = ""; }
+  }
+  if(!a){ setHTML($("#agent-detail"), `<div class="empty">Register an agent to give it a type and hooks.</div>`); return; }
+  const cal = a.cal||{}, done = delivery.get(a.id), type = (cat.specialties||[]).find(s=>s.id===(a.specialty||"generalist"));
+  const calText = cal.status==="running" ? "calibrating…" : cal.status==="done"
+    ? (cal.passed ? `passed ${esc(cal.at||"")}` : `failed ${esc(cal.at||"")}`)
+    : cal.status==="error" ? `error: ${esc(cal.error||"")}` : "not calibrated";
+  setHTML($("#agent-detail"), `
+    <div class="ad-name">${esc(a.id)}<span class="type-badge">${esc(typeLabel(a.specialty))}</span></div>
+    <dl class="ad-facts">
+      <dt>model</dt><dd><code>${esc(a.model)}</code></dd>
+      ${a.base ? `<dt>endpoint</dt><dd><code>${esc(a.base)}</code></dd>` : ""}
+      <dt>reputation</dt><dd class="rr-rep">${repBar(a)}</dd>
+      <dt>calibration</dt><dd>${calText}</dd>
+      <dt>delivery</dt><dd>${done ? `${esc(done.shipped)} of ${esc(done.worked)} shipped · $${(+done.usd||0).toFixed(2)} spent${
+        done.per_shipped!=null ? ` · $${(+done.per_shipped).toFixed(2)} per shipped` : ""}` : "no builds yet"}</dd>
+    </dl>`);
+  if(document.activeElement !== $("#ad-type")) $("#ad-type").value = a.specialty || "generalist";
+  $("#ad-type-desc").textContent = type ? type.description : "";
+  setHTML($("#agent-hooks"), (cat.hook_triggers||[]).map(trigger=>{
+    const hooks = (a.hooks||[]).filter(h=>h.when===trigger.id);
+    return `<div class="hook-group"><div class="hook-trigger">${esc(trigger.label)}</div>${
+      hooks.map(h=>`<div class="hook"><code>${esc(h.run)}</code><span class="hook-t">${esc(h.timeout)}s</span>
+        <button class="xbtn" onclick="removeHook(${jsArg(a.id)},${jsArg(h.id)})" aria-label="Remove hook ${esc(h.run)}">&times;</button></div>`).join("")
+      || `<div class="empty">none</div>`}</div>`;
+  }).join(""));
+}
+
+window.selectAgent = id => { selectedAgent = id; renderAgentsScreen(); };
+
+async function postJSON(path, body){
+  const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
+  return r.json().catch(()=>({ok:false, error:"server error"}));
+}
+function say(id, ok, text){ const m = document.getElementById(id); m.className = "msg "+(ok?"ok":"err"); m.textContent = text; }
+
+window.saveAgentType = async () => {
+  if(!selectedAgent) return;
+  const j = await postJSON("/api/agent/update", {id: selectedAgent, specialty: $("#ad-type").value});
+  say("ad-msg", j.ok, j.ok ? `type saved — applies from ${selectedAgent}'s next dispatch` : (j.error || "could not change the type"));
+  tickPoll();
+};
+
+window.addHook = async () => {
+  if(!selectedAgent) return;
+  const j = await postJSON("/api/agent/hook", {agent: selectedAgent, when: $("#hk-when").value,
+                                               run: $("#hk-run").value, timeout: $("#hk-timeout").value});
+  if(j.ok){ $("#hk-run").value = ""; }
+  say("hk-msg", j.ok, j.ok ? `hook added — applies from ${selectedAgent}'s next dispatch` : (j.error || "could not add the hook"));
+  tickPoll();
+};
+
+window.removeHook = async (agent, hook) => {
+  const run = ((lastState?.agents||[]).find(a=>a.id===agent)?.hooks||[]).find(h=>h.id===hook)?.run || "this hook";
+  if(!window.confirm(`Remove "${run}" from ${agent}?\nTickets dispatched from now on will no longer run it as a gate.`)) return;
+  const j = await api(`/api/agent/hook/delete?agent=${encodeURIComponent(agent)}&hook=${encodeURIComponent(hook)}`, "POST");
+  say("hk-msg", j.ok, j.ok ? "hook removed" : (j.error || "could not remove the hook"));
+  tickPoll();
+};
+
+window.calSelected = () => { if(selectedAgent) calAgent(selectedAgent); };
+window.removeSelected = () => { if(selectedAgent) delAgent(selectedAgent); };
+window.openRegister = () => { $("#register-modal").classList.add("show"); document.getElementById("ag-id").focus(); };
+window.closeRegister = () => { $("#register-modal").classList.remove("show"); };
+
 window.addAgent = async () => {
   const g = id => document.getElementById(id);
   const body = { id: g("ag-id").value.trim(), model: g("ag-model").value.trim(),
-                 base_url: g("ag-base").value.trim(),
+                 base_url: g("ag-base").value.trim(), specialty: g("ag-type").value,
                  optimism: parseFloat(g("ag-opt").value),
                  easy: parseFloat(g("ag-easy").value), medium: parseFloat(g("ag-med").value),
                  hard: parseFloat(g("ag-hard").value) };
@@ -1026,13 +1563,14 @@ window.addAgent = async () => {
   const r = await fetch("/api/agent", {method:"POST", headers:{"Content-Type":"application/json"},
                                        body: JSON.stringify(body)});
   const j = await r.json().catch(()=>({error:"server error"}));
-  if(j.ok){ msg.className="msg ok";
-            msg.textContent = "registered "+j.id + (j.key_env ? " — set its key in "+j.key_env : "");
-            g("ag-id").value=""; g("ag-model").value=""; g("ag-base").value=""; tickPoll(); }
+  if(j.ok){ msg.className="msg"; msg.textContent="";
+            say("as-msg", true, "registered "+j.id + (j.key_env ? " — set its key in "+j.key_env : ""));
+            g("ag-id").value=""; g("ag-model").value=""; g("ag-base").value="";
+            selectedAgent = j.id; closeRegister(); tickPoll(); }
   else { msg.className="msg err"; msg.textContent = j.error || "could not add agent"; }
 };
 window.addOllama = async () => {
-  const msg = document.getElementById("ag-msg");
+  const msg = document.getElementById("as-msg");
   const j = await api("/api/agent/ollama", "POST");
   if(j.ok){
     msg.className="msg ok"; msg.textContent="registered "+j.id+" using the detected local model";
@@ -1041,7 +1579,12 @@ window.addOllama = async () => {
     msg.className="msg err"; msg.textContent=j.error||"could not register Ollama";
   }
 };
-window.delAgent = async id => { await api("/api/agent/delete?id="+encodeURIComponent(id), "POST"); tickPoll(); };
+window.delAgent = async id => {
+  if(!window.confirm(`Remove agent ${id}?\nIt stops bidding and its hooks are deleted. Tickets it is already building keep running with the hooks they were dispatched with.`)) return;
+  const j = await api("/api/agent/delete?id="+encodeURIComponent(id), "POST");
+  if(j && j.ok !== false) say("as-msg", true, `removed ${id}`);
+  tickPoll();
+};
 window.calAgent = async id => {
   if(!window.confirm("Calibrate "+id+"?\nRuns ONE real benchmark build against its endpoint and seeds its cost profile from the measured spend. Uses a little of its model budget.")) return;
   const j = await api("/api/agent/calibrate?id="+encodeURIComponent(id), "POST");
@@ -1109,12 +1652,26 @@ window.resolve = async id => {
   tickPoll();
 };
 $("#mkt").onchange = async e => { await api("/api/market?on="+(e.target.checked?"1":"0"), "POST"); tickPoll(); };
-$("#btn-demo").onclick = async()=>{ await api("/api/demo","POST"); tickPoll(); };
+// Both of these wipe the whole board server-side (load_demo resets first), so both confirm.
+$("#btn-demo").onclick = async()=>{
+  $("#more").open = false;
+  if(!window.confirm("Replace the board with the demo?\nThis first deletes every ticket, event, spend record, learned rule and run transcript, then loads 7 simulated tickets.")) return;
+  prev={}; prevSeq=0; await api("/api/demo","POST"); tickPoll();
+};
 $("#btn-run").onclick = async()=>{ await api("/api/run","POST"); tickPoll(); };
-$("#btn-reset").onclick = async()=>{ prev={};prevSeq=0; await api("/api/reset","POST"); tickPoll(); };
+$("#btn-reset").onclick = async()=>{
+  $("#more").open = false;
+  if(!window.confirm("Reset the board?\nThis permanently deletes every ticket, event, spend record, learned rule and run transcript, and removes all sandboxes.")) return;
+  prev={}; prevSeq=0; await api("/api/reset","POST"); tickPoll();
+};
 
-tickPoll();
-setInterval(tickPoll, 700);
+// One poll at a time. A fixed interval kept firing while requests stalled (for
+// example across a server restart), piling up requests until the browser's
+// connection pool was exhausted and the board stayed frozen after recovery.
+async function pollLoop(){
+  try { await tickPoll(); } finally { setTimeout(pollLoop, 700); }
+}
+pollLoop();
 </script>
 </body>
 </html>

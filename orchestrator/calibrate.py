@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 from . import runners, sandbox
-from .commands import command_env, resolve_argv
+from .commands import command_env, resolve_argv, run_bounded
 
 STUB = "def clamp(n, lo, hi):\n    raise NotImplementedError\n"
 TEST = (
@@ -78,10 +78,9 @@ def run(agent_id: str, model: str, base: str | None = None) -> dict:
         res = runners.run_builder(bench_ticket(agent_id, model, base), str(wt.resolve()))
         seconds = round(time.monotonic() - t0, 2)
 
-        graded = subprocess.run(
+        graded = run_bounded(
             resolve_argv(["python", "-m", "unittest", "discover", "-q"], wt),
-            cwd=wt, capture_output=True, text=True, timeout=120,
-            env=command_env())
+            cwd=wt, timeout=120, env=command_env())
     finally:
         shutil.rmtree(wt, ignore_errors=True)
     passed = graded.returncode == 0

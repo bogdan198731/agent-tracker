@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import agents_live, cancellation
-from .commands import command_env, resolve_argv
+from .commands import command_env, resolve_argv, run_bounded
 
 OPENAI_BASE = os.environ.get("AGENT_TRACKER_OPENAI_BASE", "https://api.openai.com/v1")
 OPENAI_KEY = os.environ.get("AGENT_TRACKER_OPENAI_KEY") or os.environ.get("OPENAI_API_KEY")
@@ -115,6 +115,15 @@ def provider_capacity_failure(exc: BaseException) -> bool:
     ))
 
 
+def provider_server_failure(exc: BaseException) -> bool:
+    """The provider itself failed (HTTP 5xx: a crashed server, a model that cannot
+    load). The route is unusable; that says nothing about the ticket's work."""
+    for err in (exc, exc.__cause__, exc.__context__):
+        if isinstance(err, urllib.error.HTTPError):
+            return err.code >= 500
+    return False
+
+
 def _fallback_routes(ticket: dict, primary_model: str | None) -> list[dict]:
     """Roster routes attached by dispatch, plus the legacy env fallback."""
     routes = list((ticket.get("execution") or {}).get("provider_fallbacks") or [])
@@ -141,6 +150,8 @@ def _ticket_for_route(ticket: dict, route: dict) -> dict:
     execution.update({"model": route.get("model"),
                       "assignee": route.get("agent_id") or route.get("assignee")})
     execution["endpoint"] = route.get("endpoint") or {}
+    if "specialty" in route:  # a roster route carries its own type (the primary keeps its own)
+        execution["specialty"] = route.get("specialty")
     return {**ticket, "execution": execution}
 
 
@@ -150,6 +161,12 @@ def _with_failover(result: dict, role: str, primary: dict, route: dict,
     extra_tokens = sum(int(a.get("tokens") or 0) for a in failed_attempts)
     extra_seconds = sum(float(a.get("seconds") or 0) for a in failed_attempts)
     extra_usd = sum(float(a.get("usd") or 0) for a in failed_attempts)
+    to = {"agent_id": route.get("agent_id") or route.get("assignee"),
+          "model": route.get("model"),
+          "provider": provider_key(route.get("model"), route.get("endpoint")),
+          "endpoint": route.get("endpoint") or {}}
+    if "specialty" in route:  # only a registered agent replaces the type and hook gates
+        to.update(specialty=route.get("specialty"), hooks=route.get("hooks") or [])
     return {**result,
             "tokens": int(result.get("tokens") or 0) + extra_tokens,
             "seconds": float(result.get("seconds") or 0) + extra_seconds,
@@ -158,10 +175,7 @@ def _with_failover(result: dict, role: str, primary: dict, route: dict,
         "role": role,
         "from": {"agent_id": primary.get("agent_id"), "model": primary.get("model"),
                  "provider": provider_key(primary.get("model"), primary.get("endpoint"))},
-        "to": {"agent_id": route.get("agent_id") or route.get("assignee"),
-               "model": route.get("model"),
-               "provider": provider_key(route.get("model"), route.get("endpoint")),
-               "endpoint": route.get("endpoint") or {}},
+        "to": to,
         "reason": str(reason)[:500],
         "failed_attempts": failed_attempts,
         "remaining": remaining,
@@ -178,7 +192,6 @@ def _capacity_failover(ticket: dict, role: str, primary: dict, invoke):
         routes = _fallback_routes(ticket, primary.get("model"))
         if not routes:
             raise
-        failures = []
         failed_attempts = [{
             "agent_id": primary.get("agent_id"), "model": primary.get("model"),
             "error": str(primary_exc)[:500],
@@ -194,9 +207,12 @@ def _capacity_failover(ticket: dict, role: str, primary: dict, invoke):
             except Exception as fallback_exc:
                 # The primary quota failure authorizes trying another provider;
                 # it does not authorize hiding a real defect encountered there.
-                if not provider_capacity_failure(fallback_exc):
+                # A backup that cannot serve at all (its own quota, a server
+                # error, a model that cannot load) is skipped for the next route.
+                if not (provider_capacity_failure(fallback_exc)
+                        or provider_server_failure(fallback_exc)):
+                    _carry_spend(fallback_exc, failed_attempts)
                     raise
-                failures.append(f"{route.get('model')}: {fallback_exc}")
                 failed_attempts.append({
                     "agent_id": route.get("agent_id"), "model": route.get("model"),
                     "error": str(fallback_exc)[:500],
@@ -204,10 +220,25 @@ def _capacity_failover(ticket: dict, role: str, primary: dict, invoke):
                     "seconds": float(getattr(fallback_exc, "seconds", 0) or 0),
                     "usd": float(getattr(fallback_exc, "usd", 0) or 0),
                 })
-        raise RuntimeError(
-            f"Provider capacity failover exhausted after {primary_exc}; "
-            + "; ".join(failures)
-        ) from primary_exc
+        # Name every provider's reason: the last one alone (say, a local model's
+        # HTTP 500) hides that the primary and the other backups were out of quota.
+        raise _carry_spend(RuntimeError(
+            f"No provider could run the {role} step — "
+            + "; ".join(f"{a['agent_id'] or a['model']} ({a['model']}): {a['error']}"
+                        for a in failed_attempts)
+        ), failed_attempts) from primary_exc
+
+
+def _carry_spend(exc: BaseException, failed_attempts: list[dict]) -> BaseException:
+    """Add what the providers that already failed spent to the error being raised,
+    so the budget meters every attempt of a failed step, not only the last one."""
+    for key, cast in (("tokens", int), ("seconds", float), ("usd", float)):
+        total = cast(getattr(exc, key, 0) or 0) + sum(cast(a.get(key) or 0) for a in failed_attempts)
+        try:
+            setattr(exc, key, total)
+        except AttributeError:
+            pass   # an exception type that refuses attributes just goes unmetered
+    return exc
 
 
 # --- dispatch -----------------------------------------------------------------
@@ -237,8 +268,8 @@ def run_builder(ticket: dict, worktree: str) -> dict:
             return codex_live.run_builder(routed, worktree, model=route_model)
         ep = route.get("endpoint") or {}
         return _openai_agent(
-            agents_live.builder_prompt(routed), worktree, route_model,
-            read_only=False, max_turns=25,
+            agents_live.builder_prompt(routed, worktree), worktree, route_model,
+            read_only=False, max_turns=agents_live.worker_turns(ticket),
             agent_id=route.get("agent_id") or route.get("assignee"),
             base=ep.get("base"), price=ep.get("price"),
             log=_live_log(ticket, "builder"), acceptance=ticket.get("acceptance"),
@@ -365,7 +396,9 @@ def run_reviewer(ticket: dict, worktree: str, diff: str) -> dict:
                         if item.get("kind") != "setup"],
             ticket_id=ticket["id"],
             budget=(ticket.get("execution") or {}).get("budget_remaining"))
-        return {**res, "verdict": agents_live.parse_verdict(res["text"]),
+        return {**res, "verdict": agents_live.parse_verdict(
+                    res["text"],
+                    explicit_approval=agents_live.needs_explicit_approval(ticket, diff)),
                 "notes": res["text"]}
 
     return _capacity_failover(ticket, "reviewer", primary, invoke)
@@ -389,7 +422,7 @@ def run_recovery(ticket: dict, worktree: str, issue: str) -> dict:
         ep = route.get("endpoint") or {}
         res = _openai_agent(
             agents_live.recovery_prompt(routed, issue), worktree, route_model,
-            read_only=False, max_turns=20,
+            read_only=False, max_turns=agents_live.worker_turns(ticket),
             agent_id=route.get("agent_id") or "recovery",
             base=ep.get("base"), price=ep.get("price"),
             log=_live_log(ticket, "recovery"), acceptance=ticket.get("acceptance"),
@@ -464,11 +497,14 @@ def _exec_tool(name: str, args: dict, worktree: Path,
             command = item.get("argv") or item["run"]
             if item.get("argv"):
                 command = resolve_argv(command, worktree)
-            r = subprocess.run(command,
-                               shell=not bool(item.get("argv")), cwd=worktree,
-                               capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=int(item.get("timeout") or 300),
-                               env=command_env())
+            try:
+                r = run_bounded(command, shell=not bool(item.get("argv")), cwd=worktree,
+                                timeout=int(item.get("timeout") or 300), env=command_env())
+            except subprocess.TimeoutExpired as exc:
+                output.append(f"$ {item['run']}\ntimed out after {exc.timeout:g}s and was stopped: "
+                              "checks must finish on their own (no watch mode, no prompts)")
+                code = code or 1
+                continue
             output.append(f"$ {item['run']}\nexit {r.returncode}\n{r.stdout}{r.stderr}")
             code = code or r.returncode
         return f"exit {code}\n" + "\n".join(output)[-4000:]
@@ -486,8 +522,30 @@ def _chat(model: str, messages: list[dict], tools: list[dict],
                                  headers={"Content-Type": "application/json"})
     if key:
         req.add_header("Authorization", f"Bearer {key}")
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        # "HTTP Error 500: Internal Server Error" alone hides the provider's own
+        # explanation (a model that cannot load, an unknown model). Same status.
+        detail = _http_error_detail(exc)
+        if not detail:
+            raise
+        raise urllib.error.HTTPError(exc.url, exc.code, f"{exc.reason}: {detail}",
+                                     exc.headers, None) from exc
+
+
+def _http_error_detail(exc: urllib.error.HTTPError) -> str:
+    try:
+        body = exc.read().decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - a missing body just means no detail
+        return ""
+    try:
+        error = json.loads(body).get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+    except (ValueError, AttributeError):
+        message = body
+    return _brief(str(message or ""), 300)
 
 
 def _append(log: Path | None, line: str) -> None:

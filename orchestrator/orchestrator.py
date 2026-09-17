@@ -29,8 +29,8 @@ try:
 except ImportError:  # pragma: no cover
     raise SystemExit('the DB-backed orchestrator needs: pip install "psycopg[binary]"')
 
-from . import (backends, cancellation, context, dispatcher, marketplace, pool,
-               postmortem, rails, runners, sandbox)
+from . import (agent_profiles, backends, cancellation, context, dispatcher, marketplace,
+               pool, postmortem, rails, runners, sandbox)
 
 DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
 LIVE = os.environ.get("AGENT_TRACKER_LIVE") == "1"
@@ -62,9 +62,11 @@ def run_auction(cur, t: dict) -> dict:
     """Marketplace dispatch (section 8.1): builders bid, the auctioneer awards by
     reputation-adjusted cost. Returns the execution routing for the winner."""
     difficulty = (t["spec"] or {}).get("difficulty", "medium")
-    cur.execute("select id, model, reputation from agents where active and role = 'builder'")
+    cur.execute("""select id, model, reputation, specialty, hooks from agents
+                   where active and role = 'builder'""")
     agents = [dict(r) for r in cur.fetchall()]
     reps, truth, models, endpoints, bids = {}, {}, {}, {}, []
+    profiles = {a["id"]: agent_profiles.route_fields(a) for a in agents}
     for a in agents:
         r = a["reputation"] or {}  # doubles as the agent config blob (bidding + endpoint)
         cost = (r.get("true_cost") or {}).get(difficulty, 2.5)
@@ -85,7 +87,7 @@ def run_auction(cur, t: dict) -> dict:
                                       "bidders": [b.agent_id for b in bids]})))
     routing = {"assignee": winner.agent_id, "model": models[winner.agent_id],
                "bid_est": winner.est_cost, "sim_actual": truth[winner.agent_id],
-               "difficulty": difficulty}
+               "difficulty": difficulty, **profiles[winner.agent_id]}
     if endpoints[winner.agent_id].get("base"):  # non-Claude agent with its own endpoint
         routing["endpoint"] = endpoints[winner.agent_id]
     return routing
@@ -98,14 +100,16 @@ def pinned_routing(cur, t: dict) -> dict | None:
     aid = (t["spec"] or {}).get("agent")
     if not aid:
         return None
-    cur.execute("select id, model, reputation from agents where id = %s and active", (aid,))
+    cur.execute("""select id, model, reputation, specialty, hooks from agents
+                   where id = %s and active""", (aid,))
     a = cur.fetchone()
     if a is None:
         print(f"  [{t['id']}] pinned agent '{aid}' is not registered/active — normal dispatch")
         return None
     rep = a["reputation"] or {}
     routing = {"assignee": a["id"], "model": a["model"], "pinned": True,
-               "difficulty": (t["spec"] or {}).get("difficulty", "medium")}
+               "difficulty": (t["spec"] or {}).get("difficulty", "medium"),
+               **agent_profiles.route_fields(a)}
     if rep.get("base_url"):  # the agent's own endpoint travels with the ticket
         routing["endpoint"] = {"base": rep.get("base_url"), "price": rep.get("price_per_mtok")}
     print(f"  [{t['id']}] dispatch pinned by human -> {aid}")
@@ -119,7 +123,7 @@ def provider_failover_routes(cur, t: dict, routing: dict,
     current_agent = routing.get("assignee")
     difficulty = (t.get("spec") or {}).get("difficulty", "medium")
     cur.execute(
-        "select id, model, reputation from agents where active and role = any(%s)",
+        "select id, model, reputation, specialty, hooks from agents where active and role = any(%s)",
         (list(roles),),
     )
     candidates = []
@@ -135,7 +139,8 @@ def provider_failover_routes(cur, t: dict, routing: dict,
         cost = float((rep.get("true_cost") or {}).get(difficulty, 2.5))
         score = cost * float(rep.get("optimism", 1.0)) * float(
             rep.get("rep", marketplace.NEUTRAL_REPUTATION))
-        route = {"agent_id": agent["id"], "model": agent["model"]}
+        route = {"agent_id": agent["id"], "model": agent["model"],
+                 **agent_profiles.route_fields(agent)}
         if candidate_endpoint:
             route["endpoint"] = candidate_endpoint
         candidates.append((score, agent["id"], route))
@@ -159,6 +164,21 @@ def record_provider_failover(cur, ticket_id: str | None, result: dict) -> None:
            values (%s, 'provider.failover', %s::jsonb, 'system:provider-router')""",
         (ticket_id, json.dumps(failover)),
     )
+
+
+def record_failed_spend(cur, ticket_id: str, attempt: int, error: BaseException,
+                        role: str = "builder") -> bool:
+    """Meter an agent step that failed. A crashed or out-of-turns run still spent
+    tokens, money and time; without this a loop of failing runs shows $0 and never
+    reaches the budget cap. Runners attach what they know as attributes. Returns
+    whether the ticket's budget is now exhausted."""
+    if not any(hasattr(error, key) for key in ("tokens", "usd", "seconds")):
+        return False
+    cur.execute("select record_spend(%s, %s, %s::bigint, %s::numeric, %s::int, %s)",
+                (ticket_id, attempt, int(getattr(error, "tokens", 0) or 0),
+                 float(getattr(error, "usd", 0) or 0.0),
+                 max(0, round(float(getattr(error, "seconds", 0) or 0))), role))
+    return bool(cur.fetchone()["record_spend"])
 
 
 def update_agent_reputation(cur, t: dict) -> None:
@@ -268,6 +288,13 @@ def remaining_budget(cur, t: dict) -> dict:
         "seconds": max(0, int(budget.get("wall_clock_minutes") or 0) * 60 - int(row["secs"])),
         "tokens": max(0, int(budget.get("tokens") or 0) - int(row["toks"])),
     }
+
+
+def prepare_job(cur, job_ticket: dict) -> None:
+    """Everything a worker's ticket copy needs from the tick thread: the budget
+    that is left, and the assigned agent's hooks merged into its gate."""
+    attach_remaining_budget(cur, job_ticket)
+    agent_profiles.apply_hooks(job_ticket)
 
 
 def attach_remaining_budget(cur, job_ticket: dict) -> None:
@@ -477,7 +504,7 @@ def advance(cur, t: dict) -> int:
 
     elif state == "queued":
         try:
-            BACKEND.prepare_sandbox(t)  # cut the worktree (live) / no-op (sim)
+            BACKEND.prepare_sandbox(agent_profiles.apply_hooks(dict(t)))  # worktree (live) / no-op (sim)
         except Exception as e:  # a doomed prepare must escalate, not wedge the queue
             transition(cur, tid, "sandbox_failed", "system:orchestrator",
                        {"note": f"sandbox prepare failed: {e}"})
@@ -497,20 +524,15 @@ def advance(cur, t: dict) -> int:
 
     elif state == "in_progress":
         phase, result = _pump(t, "build", BACKEND.build,
-                              prepare=lambda jt: attach_remaining_budget(cur, jt))
+                              prepare=lambda jt: prepare_job(cur, jt))
         if phase == "running":
             return 0                      # agent still working (off-thread); collect later
         if phase == "error":
             from . import codex_live
-            if isinstance(result, codex_live.CodexError):
-                cur.execute(
-                    "select record_spend(%s, %s, %s::bigint, 0::numeric, %s::int)",
-                    (tid, attempt, getattr(result, "tokens", 0),
-                     max(0, round(getattr(result, "seconds", 0)))))
-                if cur.fetchone()["record_spend"]:
-                    transition(cur, tid, "budget_exhausted", "system:budget-guard",
-                               {"note": f"Codex failed after exhausting budget: {result}"})
-                    return 1
+            if record_failed_spend(cur, tid, attempt, result):
+                transition(cur, tid, "budget_exhausted", "system:budget-guard",
+                           {"note": f"builder failed after exhausting budget: {result}"})
+                return 1
             if codex_live.retryable(result):
                 # An infra blip must not consume budget.attempts — those are for
                 # work that reached CI/review. Transient failures retry on their
@@ -534,6 +556,19 @@ def advance(cur, t: dict) -> int:
                                 "note": (f"transient provider failures exhausted on "
                                          f"attempt {attempt}: {result}")})
                 return 1
+            denials = getattr(result, "denials", None)
+            if denials:
+                # A permission/spec defect, not a crash. recovery_issue stays unset
+                # so the blocked branch escalates straight to a human: a recovery
+                # agent runs with the same grants and would be denied identically.
+                # The denied calls ride along as feedback for the next attempt.
+                transition(cur, tid, "needs_human", f"agent:{execution.get('assignee', 'builder')}",
+                           {"execution": {"resume_sandbox": True,
+                                          "recovery_issue": None,
+                                          "feedback": _with_feedback(execution, str(result))},
+                            "note": (f"builder blocked by tool permissions "
+                                     f"({len(denials)} denied call(s)); see feedback")})
+                return 1
             transition(cur, tid, "needs_human", f"agent:{execution.get('assignee', 'builder')}",
                        {"execution": {"resume_sandbox": True,
                                       "recovery_issue": f"Builder crashed: {result}"},
@@ -553,6 +588,9 @@ def advance(cur, t: dict) -> int:
             execution_update = {
                            "actual_files": result.get("changed_files", []),
                            "no_change": not result["diff_nonempty"],
+                           # the builder ran out of turns and the harness committed its
+                           # edits: the reviewer then needs an explicit approval
+                           "incomplete_build": bool(result.get("incomplete")),
                            "last_run": run_meta,
                            # a completed build proves the provider works again —
                            # the next attempt gets a fresh transient-retry budget
@@ -567,14 +605,20 @@ def advance(cur, t: dict) -> int:
                     "endpoint": selected.get("endpoint") or {},
                     "provider_fallbacks": failover.get("remaining") or [],
                 })
+                if "hooks" in selected:  # a registered agent built: its gates apply from here on
+                    execution_update.update(specialty=selected.get("specialty"),
+                                            hooks=selected["hooks"])
             transition(cur, tid, "verification_requested",
                        f"agent:{execution_update.get('assignee') or execution['assignee']}",
                        {"execution": execution_update,
                         "note": ("no diff; verifying that the requested outcome already exists"
-                                 if not result["diff_nonempty"] else "build complete")})
+                                 if not result["diff_nonempty"] else
+                                 "builder ran out of turns; verifying its unfinished work"
+                                 if result.get("incomplete") else "build complete")})
 
     elif state == "verifying":
-        phase, result = _pump(t, "checks", BACKEND.run_checks)
+        phase, result = _pump(t, "checks", BACKEND.run_checks,
+                              prepare=agent_profiles.apply_hooks)
         if phase == "running":
             return 0                      # CI suite still running (off-thread)
         if phase == "error":
@@ -602,10 +646,14 @@ def advance(cur, t: dict) -> int:
 
     elif state == "in_review":
         phase, rev = _pump(t, "review", BACKEND.review,
-                           prepare=lambda jt: attach_remaining_budget(cur, jt))
+                           prepare=lambda jt: prepare_job(cur, jt))
         if phase == "running":
             return 0                      # reviewer still reading the diff (off-thread)
         if phase == "error":
+            if BACKEND.live and record_failed_spend(cur, tid, attempt, rev, "reviewer"):
+                transition(cur, tid, "budget_exhausted", "system:budget-guard",
+                           {"note": f"reviewer failed after exhausting budget: {rev}"})
+                return 1
             transition(cur, tid, "review_flagged", "agent:reviewer-1",
                        {"execution": {"recovery_issue": f"Reviewer crashed: {rev}"},
                         "note": f"reviewer crashed: {rev}"})
@@ -649,7 +697,7 @@ def advance(cur, t: dict) -> int:
     elif state == "merging":
         from . import sandbox as _sandbox
         try:
-            merge_result = BACKEND.merge(t)
+            merge_result = BACKEND.merge(agent_profiles.apply_hooks(dict(t)))
         except _sandbox.MergeConflict as e:
             # a sibling merged first — the HARNESS merges main into the worktree
             # (agents edit files, they don't run git) and the builder resolves the
@@ -744,10 +792,12 @@ def advance(cur, t: dict) -> int:
             return 1
 
         phase, recovery = _pump(t, "recovery", BACKEND.recover,
-                                prepare=lambda jt: attach_remaining_budget(cur, jt))
+                                prepare=lambda jt: prepare_job(cur, jt))
         if phase == "running":
             return 0
         if phase == "error":
+            if BACKEND.live:   # metered; the ticket escalates either way
+                record_failed_spend(cur, tid, attempt, recovery, "recovery")
             transition(cur, tid, "triage_escalated", "agent:recovery-1",
                        {"execution": {"recovery_cycles": cycles + 1,
                                       "recovery_notes": str(recovery),

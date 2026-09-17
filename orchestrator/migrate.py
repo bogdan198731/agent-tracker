@@ -23,6 +23,11 @@ except ImportError:  # pragma: no cover
 DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
 
 DDL = """
+-- Agent types and hooks (orchestrator/agent_profiles.py). Existing agents become
+-- generalists with no hooks.
+alter table agents add column if not exists specialty text not null default 'generalist';
+alter table agents add column if not exists hooks jsonb not null default '[]'::jsonb;
+
 -- Register the built-in Codex CLI lane without replacing operator-tuned costs,
 -- model selection, reputation, or active state on an existing installation.
 insert into agents (id, role, model, reputation, active)
@@ -167,8 +172,8 @@ def main() -> None:
             cur.execute(DDL)
         ollama = register_ollama(conn)
         conn.commit()
-        print("migrations applied (Codex agent, lint rules, spend roles, recovery "
-              "transitions, dead-dependency escalation)")
+        print("migrations applied (agent types and hooks, Codex agent, lint rules, "
+              "spend roles, recovery transitions, dead-dependency escalation)")
         if ollama:
             print(f"Ollama agent ready ({ollama['model']})")
 

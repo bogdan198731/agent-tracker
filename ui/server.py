@@ -32,9 +32,9 @@ except ImportError:  # pragma: no cover
     raise SystemExit('the UI needs: pip install "psycopg[binary]"')
 
 from orchestrator import orchestrator as orch  # noqa: E402
-from orchestrator import (backends, calibrate, cancellation, codex_live, context,
-                          dispatcher, ollama_live, planner, pool, projects, runners,
-                          sandbox)  # noqa: E402
+from orchestrator import (agent_profiles, backends, calibrate, cancellation, codex_live,
+                          context, dispatcher, ollama_live, planner, pool, projects,
+                          runners, sandbox)  # noqa: E402
 
 DSN = orch.DSN
 INDEX_PATH = Path(__file__).parent / "index.html"
@@ -107,11 +107,15 @@ DEMO = [
 
 def snapshot(conn) -> dict:
     with conn.cursor(row_factory=dict_row) as cur:
+        # issue/stopped let the attention strip say why a ticket is stuck without a
+        # detail fetch per card; the issue is clipped because this runs every poll.
         cur.execute("""select id, title, state, priority, parent_id,
                               execution->>'assignee' as assignee,
                               execution->>'attempt'  as attempt,
                               spec->>'difficulty'    as difficulty,
-                              spec->>'agent'         as pinned
+                              spec->>'agent'         as pinned,
+                              left(execution->>'recovery_issue', 240) as issue,
+                              coalesce(execution->>'human_stopped' = 'true', false) as stopped
                        from tickets where type <> 'epic' order by priority, created_at""")
         tickets = cur.fetchall()
         cur.execute("""select seq, ticket_id, kind, actor, payload,
@@ -123,10 +127,11 @@ def snapshot(conn) -> dict:
         cur.execute("""select id, model, coalesce(reputation->>'rep','1.0') as rep,
                               reputation->>'base_url' as base,
                               reputation->'true_cost' as true_cost,
-                              reputation->'calibration' as cal
+                              reputation->'calibration' as cal,
+                              specialty, hooks, active
                        from agents order by id""")
         agents = cur.fetchall()
-        cur.execute("select id, title from human_queue")
+        cur.execute("select id, title, left(context->>'note', 240) as note from human_queue")
         human_queue = cur.fetchall()
         cur.execute("select count(*)::int as events from events")
         counts = {"events": cur.fetchone()["events"]}
@@ -148,7 +153,8 @@ def snapshot(conn) -> dict:
             "agents": agents, "human_queue": human_queue, "counts": counts,
             "epics": epics, "building": sorted(live),
             "running": _run_state["sim"] or bool(live), "running_label": label,
-            "market": orch.MARKET, "health": health}
+            "market": orch.MARKET, "health": health,
+            "agent_catalog": agent_profiles.catalog()}
 
 
 DIFFICULTIES = {"easy", "medium", "hard"}
@@ -199,15 +205,18 @@ def ticket_detail(conn, ticket_id: str) -> dict:
         cur.execute("""select id, source_ticket from kb_entries
                        where source_ticket = %s order by id""", (ticket_id,))
         kb = cur.fetchall()
-        cur.execute("select id from agents where active order by id")
-        roster = [r["id"] for r in cur.fetchall()]
+        cur.execute("select id, specialty from agents where active order by id")
+        active = cur.fetchall()
     cap = float((t["budget"] or {}).get("cost_usd_cap") or 0)
     total = round(sum(r["usd"] for r in spend_rows), 4)
     return {"ticket": t, "events": events, "kb": kb,
             "spend": {"cap": cap, "total": total, "rows": spend_rows},
             "transcripts": _read_transcripts(ticket_id),
             "building": ticket_id in _run_state["live"],
-            "agents": roster}
+            "agents": [r["id"] for r in active],
+            # lets the pin selector say what each agent is ("codex — UI designer")
+            "agent_types": {r["id"]: agent_profiles.specialty_label(r["specialty"])
+                            for r in active}}
 
 
 _pick_lock = threading.Lock()
@@ -364,13 +373,18 @@ def create_agent(conn, data: dict) -> str:
     base = (data.get("base_url") or "").strip()
     if base:                                    # per-agent OpenAI-compatible endpoint
         reputation["base_url"] = base
+    specialty = agent_profiles.normalize_specialty(data.get("specialty"))
     with conn.cursor() as cur:
+        # Re-registering keeps the agent's hooks: they are operator gates, not profile.
         cur.execute(
-            """insert into agents (id, role, model, reputation, active)
-               values (%s, 'builder', %s, %s::jsonb, true)
+            """insert into agents (id, role, model, reputation, active, specialty)
+               values (%s, 'builder', %s, %s::jsonb, true, %s)
                on conflict (id) do update
-                 set model = excluded.model, reputation = excluded.reputation, active = true""",
-            (aid, model, json.dumps(reputation)))
+                 set model = excluded.model, reputation = excluded.reputation, active = true,
+                     specialty = excluded.specialty""",
+            (aid, model, json.dumps(reputation), specialty))
+        _agent_event(cur, "agent.registered", aid,
+                     {"model": model, "specialty": specialty, "base_url": base or None})
     conn.commit()
     # The API key is never stored in the DB — it's read from this env var (or the
     # global AGENT_TRACKER_OPENAI_KEY). Tell the operator which one to set.
@@ -384,10 +398,74 @@ def register_ollama(conn) -> dict:
     return create_agent(conn, ollama_live.agent_values(ollama_live.health(force=True)))
 
 
+def _agent_event(cur, kind: str, aid: str, payload: dict) -> None:
+    """Roster changes are human interventions on the fleet, so they are audited
+    in the same event log as ticket work (with no ticket attached)."""
+    cur.execute("""insert into events (ticket_id, kind, payload, actor)
+                   values (null, %s, %s::jsonb, 'human:ui')""",
+                (kind, json.dumps({"agent": aid, **payload})))
+
+
 def delete_agent(conn, aid: str) -> None:
     with conn.cursor() as cur:
         cur.execute("delete from agents where id = %s", (aid,))
+        if cur.rowcount:
+            _agent_event(cur, "agent.removed", aid, {})
     conn.commit()
+
+
+def _locked_agent(cur, aid: str) -> dict:
+    cur.execute("select id, specialty, hooks from agents where id = %s for update", (aid,))
+    row = cur.fetchone()
+    if row is None:
+        raise ValueError(f"no such agent: {aid}")
+    return row
+
+
+def update_agent(conn, data: dict) -> dict:
+    """Change an agent's type. Tickets already dispatched keep the type they were
+    given; the new one applies from the agent's next dispatch."""
+    aid = (data.get("id") or "").strip()
+    specialty = agent_profiles.normalize_specialty(data.get("specialty"))
+    with conn.cursor(row_factory=dict_row) as cur:
+        row = _locked_agent(cur, aid)
+        if row["specialty"] != specialty:
+            cur.execute("update agents set specialty = %s where id = %s", (specialty, aid))
+            _agent_event(cur, "agent.type_changed", aid,
+                         {"from": row["specialty"], "to": specialty})
+    conn.commit()
+    return {"id": aid, "specialty": specialty}
+
+
+def add_agent_hook(conn, data: dict) -> dict:
+    """Attach a command to an agent's gates. It runs on the agent's next dispatch;
+    tickets already in flight keep the hooks they were dispatched with."""
+    aid = (data.get("agent") or "").strip()
+    hook = agent_profiles.make_hook(data.get("when"), data.get("run"), data.get("timeout"))
+    with conn.cursor(row_factory=dict_row) as cur:
+        row = _locked_agent(cur, aid)
+        hooks = list(row["hooks"] or [])
+        if len(hooks) >= agent_profiles.MAX_HOOKS_PER_AGENT:
+            raise ValueError(f"{aid} already has {len(hooks)} hooks; remove one first")
+        hooks.append(hook)
+        cur.execute("update agents set hooks = %s::jsonb where id = %s", (json.dumps(hooks), aid))
+        _agent_event(cur, "agent.hook_added", aid, {"hook": hook})
+    conn.commit()
+    return {"id": aid, "hook": hook}
+
+
+def delete_agent_hook(conn, aid: str, hook_id: str) -> dict:
+    with conn.cursor(row_factory=dict_row) as cur:
+        row = _locked_agent(cur, aid)
+        hooks = list(row["hooks"] or [])
+        kept = [h for h in hooks if h.get("id") != hook_id]
+        if len(kept) == len(hooks):
+            raise ValueError(f"{aid} has no hook {hook_id}")
+        removed = next(h for h in hooks if h.get("id") == hook_id)
+        cur.execute("update agents set hooks = %s::jsonb where id = %s", (json.dumps(kept), aid))
+        _agent_event(cur, "agent.hook_removed", aid, {"hook": removed})
+    conn.commit()
+    return {"id": aid, "removed": hook_id}
 
 
 _cal_lock = threading.Lock()
@@ -1051,6 +1129,13 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, **create_agent(conn, self._body())})
                 elif path == "/api/agent/ollama":
                     self._json({"ok": True, **register_ollama(conn)})
+                elif path == "/api/agent/update":
+                    self._json({"ok": True, **update_agent(conn, self._body())})
+                elif path == "/api/agent/hook":
+                    self._json({"ok": True, **add_agent_hook(conn, self._body())})
+                elif path == "/api/agent/hook/delete":
+                    self._json({"ok": True, **delete_agent_hook(
+                        conn, qs.get("agent", [""])[0], qs.get("hook", [""])[0])})
                 elif path == "/api/agent/delete":
                     delete_agent(conn, qs.get("id", [""])[0]); self._json({"ok": True})
                 elif path == "/api/agent/calibrate":

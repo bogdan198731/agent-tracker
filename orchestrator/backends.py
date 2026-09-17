@@ -61,16 +61,31 @@ class LiveBackend:
     def build(self, ticket: dict) -> dict:
         attempt = ticket["execution"].get("attempt", 1)
         wt = sandbox.workdir(ticket)
-        res = runners.run_builder(ticket, str(wt))  # claude CLI or OpenAI-compatible
+        out_of_turns = None
+        try:
+            res = runners.run_builder(ticket, str(wt))  # claude CLI or OpenAI-compatible
+        except agents_live.TurnBudgetExhausted as exc:
+            # Out of turns mid-work. What it edited is still in the sandbox: let the
+            # deterministic gates judge it instead of throwing the run's work away.
+            out_of_turns = exc
+            res = {"text": str(exc), "turns": getattr(exc, "turns", 0) or 0,
+                   **{key: getattr(exc, key, 0) or 0 for key in ("tokens", "usd", "seconds")}}
         sandbox.save_transcript(ticket["id"], attempt, "builder", res["text"])
         setup_green, setup_failures = sandbox.run_setup(ticket, wt)
         if not setup_green:
-            raise RuntimeError("project setup failed after scaffolding:\n" +
-                               "\n\n".join(setup_failures))
+            failure = RuntimeError("project setup failed after scaffolding:\n" +
+                                   "\n\n".join(setup_failures))
+            for key in ("tokens", "usd", "seconds"):   # the build before it was still paid for
+                setattr(failure, key, res.get(key, 0))
+            raise failure
         diff_nonempty = sandbox.commit(ticket, attempt)
+        if out_of_turns is not None and not diff_nonempty:
+            raise out_of_turns          # nothing to verify: the failure stands as it was
+        note = (f"out of turns after {res['turns']} turns; verifying the unfinished work"
+                if out_of_turns is not None else f"{res['turns']} turns, ${res['usd']:.2f}")
         return {"tokens": res["tokens"], "usd": res["usd"],
-                "diff_nonempty": diff_nonempty,
-                "note": f"{res['turns']} turns, ${res['usd']:.2f}",
+                "diff_nonempty": diff_nonempty, "incomplete": out_of_turns is not None,
+                "note": note,
                 "text": res["text"], "changed_files": sandbox.changed_files(ticket),
                 **{k: res[k] for k in
                    ("seconds", "queue_seconds", "token_usage", "model", "cli_version",

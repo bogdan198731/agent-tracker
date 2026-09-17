@@ -1,8 +1,10 @@
 """Ollama discovery, roster enrollment, and provider routing."""
 
+import io
 import json
 import os
 import unittest
+import urllib.error
 from unittest import mock
 
 from orchestrator import migrate, ollama_live, runners
@@ -48,6 +50,21 @@ class Discovery(unittest.TestCase):
             result = ollama_live.health(force=True)
         self.assertFalse(result["ok"])
         self.assertIn("not installed", result["error"])
+
+    def test_installed_model_that_cannot_load_is_not_healthy(self):
+        tags = Response({"models": [{"model": "gpt-oss:20b"}]})
+        broken = urllib.error.HTTPError(
+            "http://127.0.0.1:11434/api/show", 500, "Internal Server Error", {},
+            io.BytesIO(b'{"error": "tensor \\"blk.0.ffn_down_exps.weight\\" size overflow"}'))
+        with mock.patch.dict(os.environ, {"AGENT_TRACKER_OLLAMA_MODEL": ""}), \
+             mock.patch("orchestrator.ollama_live.urllib.request.urlopen",
+                        side_effect=[tags, broken]):
+            result = ollama_live.health(force=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["model"], "gpt-oss:20b")
+        self.assertIn("cannot be loaded", result["error"])
+        self.assertIn("size overflow", result["error"])
+        self.assertIn("ollama pull gpt-oss:20b", result["error"])
 
     def test_roster_prefix_is_removed_on_the_wire(self):
         self.assertEqual(runners.provider_of("ollama/gpt-oss:20b"), "ollama")

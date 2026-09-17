@@ -17,8 +17,12 @@ import time
 
 from . import cancellation
 
-BUILDER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash(python -m unittest*)"
+BUILDER_TOOLS = "Read,Edit,Write,Glob,Grep"
+PYTHON_TEST_TOOL = "Bash(python -m unittest*)"  # the default toy repo and Python projects
 REVIEWER_TOOLS = "Read,Glob,Grep"  # adversarial reviewer: look, don't touch
+# A worker's turns scale with the ticket: a hard ticket reads a whole project and
+# writes hundreds of lines, and every tool call — refused ones included — is a turn.
+WORKER_TURNS = {"easy": 25, "medium": 40, "hard": 60}
 # A step never gets less than this, even when the wall-clock budget is nearly
 # gone — a guaranteed-timeout call would only burn tokens for nothing. The
 # budget guard still fires right after, so the overshoot is bounded by a minute.
@@ -36,6 +40,17 @@ def step_timeout(ticket: dict, default: int) -> int:
     return max(MIN_STEP_SECONDS, min(default, int(remaining)))
 
 
+def worker_turns(ticket: dict) -> int:
+    difficulty = ((ticket.get("spec") or {}).get("difficulty")
+                  or (ticket.get("execution") or {}).get("difficulty"))
+    return WORKER_TURNS.get(difficulty, WORKER_TURNS["medium"])
+
+
+def worker_timeout(ticket: dict) -> int:
+    """Room for every turn (about 20 s each), still capped by the remaining budget."""
+    return step_timeout(ticket, max(600, worker_turns(ticket) * 20))
+
+
 def _context_edit_rule(ticket: dict) -> str:
     if "CONTEXT.md" in (ticket.get("spec") or {}).get("files", []):
         return ("CONTEXT.md is explicitly owned by this ticket. Make only the documented "
@@ -50,7 +65,12 @@ def worker_tools(ticket: dict) -> str:
     adds no new command category. Arguments are restricted to shell-inert tokens before
     adding a Claude Bash prefix permission; operator shell commands remain harness-only.
     """
+    from . import projects
+
     tools = [BUILDER_TOOLS]
+    stack = (ticket.get("spec") or {}).get("stack")
+    if stack not in projects.KNOWN_STACKS or stack == "python":
+        tools.append(PYTHON_TEST_TOOL)   # a Node or Go project has no use for it
     safe_arg = re.compile(r"^[A-Za-z0-9_@%+=:./\\-]+$")
     for item in ticket.get("acceptance", []):
         stage = item.get("stage") or ("setup" if item.get("kind") == "setup" else "verify")
@@ -63,6 +83,132 @@ def worker_tools(ticket: dict) -> str:
         if permission not in tools:
             tools.append(permission)
     return ",".join(tools)
+
+
+def tool_rules(allowed_tools: str, turns: int) -> str:
+    """The Claude lane's exact grants, stated up front: a refused call still costs a turn."""
+    commands = [item.strip()[len("Bash("):-1].rstrip("*").strip()
+                for item in allowed_tools.split(",") if item.strip().startswith("Bash(")]
+    listed = "\n".join(f"  - `{command}`" for command in commands) or "  - (none)"
+    return ("\n## Tools in this run\n"
+            f"- You have {turns} turns. Every tool call is a turn, including a refused one.\n"
+            "- Inspect files with Read, Glob and Grep; change them with Edit and Write.\n"
+            "- The only shell commands allowed are these, run as written from the working "
+            "directory — no `cd … &&` prefix, no pipes, and no other command (ls, cat, grep, "
+            "find, node -e, npx…):\n" + listed + "\n"
+            "- Anything else is refused. The harness runs setup and every acceptance check "
+            "after you finish. If turns run low, finish your edits: unfinished work left in "
+            "the sandbox is still verified by the gates.\n")
+
+
+# The reviewer reads the diff inline, so one scaffolding commit (a framework
+# skeleton plus its lockfile) can exceed the model's prompt limit outright —
+# UI-3 produced 3.5 MB. Generated files collapse to a line and the remainder is
+# capped; the reviewer already has read-only tools to inspect the working tree.
+MAX_REVIEW_DIFF_CHARS = 120_000
+GENERATED_FILES = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+                   "Cargo.lock", "composer.lock", "Gemfile.lock", "go.sum")
+GENERATED_SUFFIXES = (".lock", ".min.js", ".min.css", ".map", ".snap")
+
+
+def _diff_path(section: str) -> str:
+    head = section.splitlines()[0] if section else ""
+    match = re.match(r"diff --git a/(.+?) b/", head)
+    return match.group(1) if match else head[:80]
+
+
+def _is_generated(path: str) -> bool:
+    return path.rsplit("/", 1)[-1] in GENERATED_FILES or path.endswith(GENERATED_SUFFIXES)
+
+
+def review_diff(diff: str, footprint=(), max_chars: int = MAX_REVIEW_DIFF_CHARS) -> str:
+    """The diff, shrunk to what a reviewer can actually read.
+
+    Generated files (lockfiles, minified bundles, source maps) collapse to a
+    single line and the ticket's own file footprint is kept first, so the budget
+    goes to hand-written code. Everything dropped is listed by name: a reviewer
+    must never conclude "absent from the diff" means "unchanged" — it verifies
+    findings against the working tree anyway.
+    """
+    sections = re.split(r"(?m)^(?=diff --git )", diff)
+    preamble = sections.pop(0) if sections and not sections[0].startswith("diff --git ") else ""
+    if not sections:
+        return diff
+
+    owned = {path.replace("\\", "/") for path in (footprint or ())}
+    # Priority decides what fits in the budget; the diff itself stays in its
+    # original order, so an already-small diff is passed through untouched.
+    priority = sorted(range(len(sections)),
+                      key=lambda i: (_diff_path(sections[i]) not in owned, len(sections[i])))
+    kept: set[int] = set()
+    notes: dict[int, str] = {}
+    used = len(preamble)
+    for index in priority:
+        section = sections[index]
+        path, lines = _diff_path(section), section.count("\n")
+        if _is_generated(path):
+            notes[index] = f"{path} ({lines} lines, generated file — body omitted)"
+        elif used + len(section) > max_chars:
+            notes[index] = f"{path} ({lines} lines, omitted — diff budget reached)"
+        else:
+            kept.add(index)
+            used += len(section)
+
+    trimmed = [notes[index] for index in sorted(notes)]
+    shown = preamble + "".join(section for index, section in enumerate(sections)
+                               if index in kept)
+    if trimmed:
+        shown += ("\n[diff trimmed for review] These files changed but are not shown in "
+                  "full. Read them in the working tree before relying on them:\n"
+                  + "\n".join(f"- {note}" for note in trimmed) + "\n")
+    return shown
+
+
+class TurnBudgetExhausted(RuntimeError):
+    """The worker used every turn it was given before it finished.
+
+    The edits it made are still in the sandbox, so the backend sends them through
+    the deterministic gates instead of discarding the run's work.
+    """
+
+
+class PermissionDenialExhausted(TurnBudgetExhausted):
+    """The worker burned its turn budget on tool calls the harness refuses.
+
+    Not a crash and not transient: the ticket asks for something the worker is
+    not permitted to do (or points it outside its sandbox). A retry — or a
+    recovery agent, which runs with the same grants — would hit the same wall,
+    so the denied calls become feedback and the ticket goes to a human.
+    """
+
+    def __init__(self, message: str, denials: list[dict]):
+        super().__init__(message)
+        self.denials = denials
+
+
+def denial_message(denials: list, allowed_tools: str) -> str:
+    """The denied calls, deduplicated with retry counts, as actionable feedback.
+
+    Entries are CLI-shaped dicts, but older/other CLI versions report plain
+    strings — both render.
+    """
+    counts: dict[str, int] = {}
+    for denial in denials:
+        if isinstance(denial, dict):
+            tool_input = denial.get("tool_input") or {}
+            call = tool_input.get("command") or json.dumps(tool_input, ensure_ascii=False)[:120]
+            key = f"{denial.get('tool_name', 'tool')}: {call}"
+        else:
+            key = str(denial)
+        counts[key] = counts.get(key, 0) + 1
+    listed = "\n".join(f"- {key}" + (f"  (tried {n}x)" if n > 1 else "")
+                       for key, n in counts.items())
+    return ("The previous attempt spent its whole turn budget on tool calls this harness "
+            f"refuses:\n{listed}\n"
+            f"Permitted tools were: {allowed_tools}\n"
+            "Setup and acceptance commands are run by the harness after the worker returns, "
+            "and paths outside the sandbox worktree are never reachable. Do not retry a "
+            "denied call: edit files, then finish and let the harness verify.")
 
 
 def _claude_argv() -> list[str]:
@@ -128,36 +274,75 @@ def run_claude(prompt: str, cwd: str, allowed_tools: str,
         raise RuntimeError(f"claude produced no output (exit {proc.returncode}): "
                            f"{stderr.strip()[:500]}")
     data = json.loads(stdout)
-    if proc.returncode != 0 or data.get("is_error"):
-        detail = str(data.get("result") or data.get("error") or "").strip()
-        if not detail:
-            diagnostic = {k: data.get(k) for k in
-                          ("subtype", "api_error_status", "stop_reason", "terminal_reason",
-                           "permission_denials") if data.get(k) not in (None, "", [])}
-            detail = json.dumps(diagnostic, ensure_ascii=False) if diagnostic else ""
-        detail = detail or stderr.strip() or "Claude returned no diagnostic"
-        raise RuntimeError(f"claude failed (exit {proc.returncode}): "
-                           f"{detail[:700]}")
     usage = data.get("usage") or {}
+    spent = {
+        "usd": float(data.get("total_cost_usd") or 0.0),
+        "tokens": int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0),
+        "turns": data.get("num_turns", 0),
+        "seconds": time.monotonic() - started,
+    }
+    if proc.returncode != 0 or data.get("is_error"):
+        error = _cli_failure(data, proc.returncode, stderr, allowed_tools)
+        # A failed run still spent tokens, money and time: carry them so the
+        # budget meters failures too, and a loop of them hits the cap.
+        for key, value in spent.items():
+            setattr(error, key, value)
+        raise error
     structured = data.get("structured_output")
     return {
         "text": (json.dumps(structured, ensure_ascii=False) if structured is not None
                  else data.get("result", "") or ""),
-        "usd": float(data.get("total_cost_usd") or 0.0),
-        "tokens": int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0),
-        "turns": data.get("num_turns", 0),
+        **spent,
         "is_error": False,
-        "seconds": time.monotonic() - started,
     }
 
 
-def builder_prompt(ticket: dict) -> str:
-    """The ticket, rendered as the builder's whole world (provider-agnostic)."""
-    from . import context, sandbox, workers  # render_prompt: the ticket IS the prompt
+def _cli_failure(data: dict, returncode: int, stderr: str, allowed_tools: str) -> RuntimeError:
+    denials = data.get("permission_denials") or []
+    out_of_turns = (data.get("subtype") == "error_max_turns"
+                    or data.get("terminal_reason") == "max_turns")
+    # Out of turns WITH denials is a permission/spec defect, not a crash:
+    # report what was refused instead of a raw CLI diagnostic.
+    if denials and out_of_turns:
+        # Keep the CLI's own terminal state in the text: operators grep for it,
+        # and it distinguishes this from a turn budget simply being too small.
+        terminal = data.get("subtype") or data.get("terminal_reason")
+        return PermissionDenialExhausted(
+            f"{denial_message(denials, allowed_tools)}\n(CLI terminal state: {terminal})",
+            denials)
+    detail = str(data.get("result") or data.get("error") or "").strip()
+    if not detail:
+        diagnostic = {k: data.get(k) for k in
+                      ("subtype", "api_error_status", "stop_reason", "terminal_reason",
+                       "permission_denials") if data.get(k) not in (None, "", [])}
+        detail = json.dumps(diagnostic, ensure_ascii=False) if diagnostic else ""
+    detail = detail or stderr.strip() or "Claude returned no diagnostic"
+    kind = TurnBudgetExhausted if out_of_turns else RuntimeError
+    return kind(f"claude failed (exit {returncode}): {detail[:700]}")
 
+
+def builder_prompt(ticket: dict, worktree: str | None = None) -> str:
+    """The ticket, rendered as the builder's whole world (provider-agnostic).
+
+    `worktree` is the sandbox the worker actually runs in. Naming it keeps
+    builders from reaching for the spec's own repo path, which is outside the
+    sandbox and denied.
+    """
+    from . import agent_profiles, context, sandbox, workers  # render_prompt: the ticket IS the prompt
+
+    role = agent_profiles.specialty_instructions((ticket.get("execution") or {}).get("specialty"))
+    here = f" ({worktree})" if worktree else ""
     prompt = workers.render_prompt(ticket) + (
+        "\n\n## Your role on this fleet\n" + role if role else "") + (
         "\n\n## Harness rules\n"
-        "- You are in this ticket's sandbox worktree; work only here.\n"
+        f"- Your working directory IS this ticket's sandbox worktree{here}; work only here.\n"
+        "- It already holds the project's files and installed dependencies. Repository "
+        "paths mentioned anywhere in this ticket refer to the original project, are not "
+        "reachable from the sandbox, and must never be opened — use relative paths.\n"
+        "- You run unattended: nobody reads or answers questions until you finish. Never "
+        "stop to ask what to do or which option to take — decide within the ticket's goal, "
+        "constraints and decisions, and do the work. Finishing with no changes means you "
+        "verified the goal is already met, and an independent reviewer checks that claim.\n"
         "- Make the acceptance checks pass. Do not commit — the harness commits.\n"
         "- Run an exact acceptance command when your tools permit it; do not ask the "
         "operator for permission. If a command is denied, do not repeatedly retry or seek "
@@ -177,11 +362,23 @@ def builder_prompt(ticket: dict) -> str:
     return prompt
 
 
+def no_diff(diff: str) -> bool:
+    """The attempt changed nothing (git mode: empty diff; plain folders: a marker)."""
+    return not diff.strip() or "no textual changes detected" in diff.lower()
+
+
+def needs_explicit_approval(ticket: dict, diff: str) -> bool:
+    """Nothing claims the work is finished: the builder changed nothing, or it ran
+    out of turns and the harness committed what it had so far."""
+    return no_diff(diff) or bool((ticket.get("execution") or {}).get("incomplete_build"))
+
+
 def reviewer_prompt(ticket: dict, diff: str) -> str:
     from . import workers
 
     spec = ticket["spec"]
-    no_change = not diff.strip() or "no textual changes detected" in diff.lower()
+    no_change = no_diff(diff)
+    incomplete = not no_change and bool((ticket.get("execution") or {}).get("incomplete_build"))
     recovery = (ticket.get("execution") or {}).get("recovery_notes")
     return (
         "You are the review gate in an agent-run issue tracker. A different agent "
@@ -202,12 +399,21 @@ def reviewer_prompt(ticket: dict, diff: str) -> str:
         "on speculative language such as 'likely', 'if', or 'not shown'.\n"
         "- For every blocking finding, include a separate line in exactly this form: "
         "EVIDENCE: relative/path:line - concrete current-state defect. Use repository-"
-        "relative paths and a real line number. Findings without this evidence are "
-        "non-blocking.\n\n"
-        + ("This attempt has no diff. Inspect the current repository state and the "
-           "passing acceptance results to decide whether the requested outcome already "
-           "exists. Approve when it does; request changes only when the goal is still unmet.\n\n"
+        "relative paths and a real line number or line range (src/app.ts:40 or "
+        "src/app.ts:40-52). Findings without this evidence are non-blocking.\n\n"
+        + ("This attempt has no diff: the builder changed nothing. Inspect the current "
+           "repository state and the passing acceptance results to decide whether the "
+           "requested outcome already exists. It passes ONLY on an explicit final "
+           "`VERDICT: approve` after you have verified the whole goal is met; if any part "
+           "of the goal is unmet, request changes (EVIDENCE lines are welcome but not "
+           "required here).\n\n"
            if no_change else "")
+        + ("The builder ran out of turns before it finished; the harness committed its "
+           "unfinished work so the gates can judge it. Check the WHOLE goal against the "
+           "current working tree, not only this diff. It passes ONLY on an explicit final "
+           "`VERDICT: approve`; if any part of the goal is missing, request changes and "
+           "name what is missing.\n\n"
+           if incomplete else "")
         + f"## Ticket {ticket['id']}: {ticket['title']}\n"
         f"Goal: {spec.get('goal', '')}\n"
         f"Constraints: {spec.get('constraints', [])}\n"
@@ -215,25 +421,35 @@ def reviewer_prompt(ticket: dict, diff: str) -> str:
         + workers.render_decisions(spec) + "\n\n"
         + ("## Recovery-agent report (independently verify; do not trust blindly)\n"
            + recovery[-3000:] + "\n\n" if recovery else "")
-        + f"## Diff under review\n```diff\n{diff}\n```\n\n"
+        + "## Diff under review\n```diff\n"
+        + review_diff(diff, spec.get("files") or []) + "\n```\n\n"
         "Reply with your findings and any EVIDENCE lines, then a final line that is "
         "EXACTLY either\n"
         "VERDICT: approve\nor\nVERDICT: changes"
     )
 
 
-def parse_verdict(text: str) -> str:
-    """Accept only concrete review rejections.
+def parse_verdict(text: str, explicit_approval: bool = False) -> str:
+    """Accept only concrete review rejections — unless nothing claims completion.
 
     Deterministic checks have already passed at this gate, so an unsubstantiated or
     malformed model response must not consume every retry and wedge the fleet.  A
-    rejection is blocking only when it follows the evidence contract in the prompt.
+    rejection is blocking only when it follows the evidence contract in the prompt
+    (a line or a line range: `path:41` or `path:41-60`).
+
+    `explicit_approval` is the opposite case (see needs_explicit_approval): a no-diff
+    attempt, or a builder that ran out of turns. Passing checks prove nothing about
+    work that was never done — a builder that only asked a question still passes an
+    unchanged suite — so the work stands only on the reviewer's explicit final approval.
     """
     verdicts = re.findall(r"(?im)^VERDICT:\s*(approve|changes)\s*$", text)
+    if explicit_approval:
+        return "approve" if verdicts and verdicts[-1].lower() == "approve" else "changes"
     if not verdicts or verdicts[-1].lower() == "approve":
         return "approve"
     evidence = re.search(
-        r"(?im)^EVIDENCE:\s+(?![A-Za-z]:[\\/])[^\r\n:]+(?:[\\/][^\r\n:]+)*:\d+\s+-\s+\S",
+        r"(?im)^EVIDENCE:\s+(?![A-Za-z]:[\\/])[^\r\n:]+(?:[\\/][^\r\n:]+)*"
+        r":\d+(?:\s*[-–]\s*\d+)?\s+[-–—]\s+\S",
         text,
     )
     return "changes" if evidence else "approve"
@@ -326,10 +542,11 @@ def recovery_contract_valid(text: str) -> bool:
 
 
 def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
+    tools, turns = worker_tools(ticket), worker_turns(ticket)
     return run_claude(
-        builder_prompt(ticket), cwd=worktree, allowed_tools=worker_tools(ticket),
-        model=model or os.environ.get("AGENT_TRACKER_BUILDER_MODEL"),
-        timeout=step_timeout(ticket, 600), ticket_id=ticket["id"],
+        builder_prompt(ticket, worktree) + tool_rules(tools, turns), cwd=worktree,
+        allowed_tools=tools, model=model or os.environ.get("AGENT_TRACKER_BUILDER_MODEL"),
+        max_turns=turns, timeout=worker_timeout(ticket), ticket_id=ticket["id"],
     )
 
 
@@ -340,15 +557,18 @@ def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = Non
         model=model or os.environ.get("AGENT_TRACKER_REVIEWER_MODEL"),
         max_turns=15, timeout=step_timeout(ticket, 600), ticket_id=ticket["id"],
     )
-    return {**result, "verdict": parse_verdict(result["text"]), "notes": result["text"]}
+    return {**result, "verdict": parse_verdict(
+                result["text"], explicit_approval=needs_explicit_approval(ticket, diff)),
+            "notes": result["text"]}
 
 
 def run_recovery(ticket: dict, worktree: str, issue: str,
                  model: str | None = None) -> dict:
+    tools, turns = worker_tools(ticket), worker_turns(ticket)
     result = run_claude(
-        recovery_prompt(ticket, issue), cwd=worktree, allowed_tools=worker_tools(ticket),
-        model=model or os.environ.get("AGENT_TRACKER_RECOVERY_MODEL"), max_turns=20,
-        timeout=step_timeout(ticket, 600), ticket_id=ticket["id"],
+        recovery_prompt(ticket, issue) + tool_rules(tools, turns), cwd=worktree,
+        allowed_tools=tools, model=model or os.environ.get("AGENT_TRACKER_RECOVERY_MODEL"),
+        max_turns=turns, timeout=worker_timeout(ticket), ticket_id=ticket["id"],
     )
     return {**result, "action": parse_recovery(result["text"]),
             "contract_valid": recovery_contract_valid(result["text"]),

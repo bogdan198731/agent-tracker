@@ -2,49 +2,16 @@
 // stub DOM, and every rendered region is checked for injection, double escaping,
 // ambiguous state colors, and needless DOM rewrites on identical polls.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
-
-const html = fs.readFileSync(path.join(__dirname, '../ui/index.html'), 'utf8');
-const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
-const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-
-function page() {
-  const nodes = new Map();
-  const writes = {};
-  const el = sel => {
-    if (!nodes.has(sel)) {
-      let inner = '';
-      nodes.set(sel, {
-        get innerHTML() { return inner; },
-        set innerHTML(v) { inner = v; writes[sel] = (writes[sel] || 0) + 1; },
-        textContent: '', value: '', checked: false, disabled: false, title: '',
-        style: {}, scrollTop: 0, scrollLeft: 0, options: [],
-        classList: {add() {}, remove() {}, contains() { return false; }},
-        appendChild() {}, contains() { return false; }, addEventListener() {},
-      });
-    }
-    return nodes.get(sel);
-  };
-  const document = {
-    querySelector: el, getElementById: id => el('#' + id), querySelectorAll: () => [],
-    addEventListener() {}, createElement: () => ({}), activeElement: null, title: '',
-  };
-  const ctx = {document, console, setInterval() {}, fetch: () => new Promise(() => {})};
-  ctx.window = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(script, ctx);
-  const rendered = () => [...nodes.values()].map(n => n.innerHTML).join('\n');
-  return {ctx, writes, rendered, html: sel => el(sel).innerHTML};
-}
+const { css, page } = require('./ui_harness.cjs');
 
 // A tag, an attribute breakout, and a JS-string breakout in one value.
 const EVIL = `x"' data-pwn="1"><b class="probe">');globalThis.pwned=1;('`;
 
 const HANDLERS = ['openTicket', 'openEpic', 'buildEpic', 'buildLive', 'resolve', 'calAgent',
-  'delAgent', 'saveTicket', 'abandonTicket', 'stopTicket', 'closeTicket'];
+  'delAgent', 'saveTicket', 'abandonTicket', 'stopTicket', 'closeTicket', 'toggleCol',
+  'selectAgent', 'removeHook'];
 
 function assertSafe(markup) {
   assert.ok(!markup.includes('<b class="probe">'), 'raw markup from data reached the DOM');
@@ -69,6 +36,8 @@ const hostileState = () => ({
     {id: EVIL, title: EVIL, state: 'escalated', assignee: EVIL, attempt: EVIL,
      difficulty: EVIL, parent_id: EVIL},
     {id: EVIL, title: EVIL, state: 'draft', pinned: EVIL},
+    {id: EVIL, title: EVIL, state: 'blocked', issue: EVIL, assignee: EVIL},
+    {id: EVIL, title: EVIL, state: EVIL},
   ],
   events: [
     {seq: 4, ticket_id: EVIL, kind: 'ticket.state_changed', payload: {from: EVIL, to: EVIL}, actor: EVIL, t: EVIL},
@@ -79,11 +48,16 @@ const hostileState = () => ({
   ],
   agents: [
     {id: EVIL, model: EVIL, rep: '1', base: EVIL, true_cost: {easy: EVIL, medium: 1, hard: 1},
-     cal: {status: 'error', error: EVIL}},
+     cal: {status: 'error', error: EVIL}, specialty: EVIL,
+     hooks: [{id: EVIL, when: 'after_build', run: EVIL, timeout: EVIL},
+             {id: EVIL, when: 'before_work', run: EVIL, timeout: 300}]},
     {id: 'codex', model: 'codex', rep: '1', cal: {}},
   ],
+  agent_catalog: {specialties: [{id: 'generalist', label: EVIL, description: EVIL}],
+                  hook_triggers: [{id: 'before_work', label: EVIL, description: EVIL},
+                                  {id: 'after_build', label: 'After each build', description: EVIL}]},
   health: {codex: {ok: false, error: EVIL, version: EVIL}},
-  human_queue: [{id: EVIL, title: EVIL}],
+  human_queue: [{id: EVIL, title: EVIL, note: EVIL}],
   epics: [{id: EVIL, title: EVIL, goal: EVIL, total: 2, done: 1, open: 1}],
   building: [], counts: {events: 4}, spend_total: 0,
 });
@@ -94,12 +68,18 @@ const detail = (overrides = {}) => ({
                   difficulty: 'hard', decisions: [{q: EVIL, a: EVIL}]},
            acceptance: [{kind: 'command', run: EVIL}, {kind: EVIL}],
            budget: {cost_usd_cap: 15, attempts: 3, tokens: 8000000},
-           execution: {assignee: EVIL, model: EVIL, attempt: 2}, links: {blocked_by: [EVIL]}},
+           execution: {assignee: EVIL, model: EVIL, attempt: 2, recovery_issue: EVIL,
+                       recovery_notes: EVIL},
+           links: {blocked_by: [EVIL]}},
   events: [
     {kind: 'ticket.state_changed', actor: EVIL, t: EVIL,
      payload: {from: 'verifying', to: 'in_progress',
                note: 'npm test -> 3 failing: expected <Leaderboard/> & got null'}},
     {kind: 'bid.awarded', actor: 'system:auctioneer', t: '1', payload: {winner: 'a&b', bid: 0.9}},
+    {kind: 'ticket.lint_failed', actor: 'system:spec-lint', t: '1', payload: {problems: [EVIL]}},
+    {kind: 'ticket.dispatch_held', actor: 'system:dispatcher', t: '1', payload: {reason: EVIL}},
+    {kind: 'ticket.state_changed', actor: 'agent:triage-1', t: '1',
+     payload: {from: 'blocked', to: 'escalated', note: EVIL}},
   ],
   kb: [{id: EVIL}],
   spend: {cap: 15, total: 1, rows: [{attempt: EVIL, role: EVIL, usd: 1, tokens: EVIL}]},
@@ -111,8 +91,23 @@ const detail = (overrides = {}) => ({
 
 test('board, feed, agents, queue and epics escape every data value', () => {
   const p = page();
-  p.ctx.render(hostileState());
+  const state = hostileState();
+  state.events.push({seq: 9, ticket_id: null, kind: 'agent.hook_added', actor: 'human:ui', t: '1',
+                     payload: {agent: EVIL, hook: {run: EVIL}}});
+  p.ctx.render(state);
   assertSafe(p.rendered());
+});
+
+test('the agents screen escapes agent ids, models, types and hook commands', () => {
+  const p = page({hash: '#/agents'});
+  p.ctx.render(hostileState());
+  p.ctx.renderCosts({totals: {usd: 1, done: 1, escalated: 0, per_shipped: 1}, by_role: [],
+                     agents: [{agent: EVIL, usd: 1, shipped: EVIL, worked: EVIL, per_shipped: 1}],
+                     top_tickets: []});
+  p.ctx.selectAgent(EVIL);
+  assertSafe(p.html('#agent-roster') + p.html('#agent-detail') + p.html('#agent-hooks')
+             + p.html('#ad-type') + p.html('#hk-when') + p.html('#agents'));
+  assert.match(p.html('#agent-hooks'), /Remove hook/);
 });
 
 test('cost analytics escape agent names and ticket ids', () => {
@@ -126,10 +121,10 @@ test('cost analytics escape agent names and ticket ids', () => {
 
 test('ticket detail and the human gate escape every data value', () => {
   const p = page();
-  p.ctx.renderDetail(detail(), false);
-  assertSafe(p.html('#modal-body'));
-  p.ctx.renderDetail(detail({ticket: {...detail().ticket, state: 'in_progress'}}), false);
-  assertSafe(p.html('#modal-body'));
+  for (const state of ['escalated', 'blocked', 'draft', 'ready', 'in_progress', EVIL]) {
+    p.ctx.renderDetail(detail({ticket: {...detail().ticket, state}}), false);
+    assertSafe(p.html('#modal-body'));
+  }
 });
 
 test('epic graph escapes child ids and titles', () => {
@@ -190,6 +185,40 @@ test('identical polls leave the DOM alone, so text selections survive', () => {
   assert.equal(p.writes['#modal-body'], opened, 'poll refresh rewrote an unchanged ticket');
   p.ctx.renderDetail(detail(), false);
   assert.equal(p.writes['#modal-body'], opened + 1, 'opening a ticket must always render it');
+});
+
+test('status polls never overlap, and a stalled poll times out instead of hanging', async () => {
+  const timers = [];
+  const calls = [];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const p = page({
+    timers: {setTimeout: (fn, ms) => { timers.push({fn, ms}); return timers.length; },
+             clearTimeout() {},
+             setInterval: fn => { timers.push({fn, ms: 'interval'}); }},
+    fetch: (url, init = {}) => {
+      calls.push(url);
+      return new Promise((_, reject) =>
+        init.signal?.addEventListener('abort', () => reject(new Error('aborted'))));
+    },
+  });
+  const state = () => calls.filter(url => url === '/api/state').length;
+  const run = ms => {
+    const due = timers.filter(t => t.ms === ms);
+    for (const t of due) timers.splice(timers.indexOf(t), 1);
+    for (const t of due) t.fn();
+  };
+  await flush();
+  assert.equal(state(), 1);
+  assert.ok(!timers.some(t => t.ms === 'interval'), 'polling must not use a fixed interval');
+  run(700);                                   // nothing is scheduled while a poll is in flight
+  await flush();
+  assert.equal(state(), 1, 'a second poll started while the first was still pending');
+  run(15000);                                 // the stalled request times out
+  for (let i = 0; i < 5; i++) await flush();
+  assert.match(p.node('#status-text').textContent, /disconnected/);
+  run(700);                                   // and the loop carries on afterwards
+  await flush();
+  assert.equal(state(), 2);
 });
 
 test('monospace token is defined and card badges do not inherit panel rows', () => {

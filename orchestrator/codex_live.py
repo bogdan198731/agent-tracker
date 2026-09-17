@@ -172,6 +172,25 @@ def _last_message(stdout: str) -> str:
     return messages[-1].strip() if messages else ""
 
 
+def _reported_failure(stdout: str) -> str:
+    """The failure Codex reported in its JSON event stream (a usage limit, an API
+    error). That is the real reason an exec failed: stderr often holds only
+    unrelated warnings, such as an MCP server failing to refresh its OAuth token."""
+    reasons: list[str] = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") not in ("error", "turn.failed"):
+            continue
+        error = event.get("error")
+        message = event.get("message") or (error.get("message") if isinstance(error, dict) else error)
+        if isinstance(message, str) and message.strip() and message.strip() not in reasons:
+            reasons.append(message.strip())
+    return " ".join(reasons)
+
+
 _kill_tree = cancellation.kill_tree  # one tree-kill implementation for every runner
 
 
@@ -317,8 +336,10 @@ def run_codex(prompt: str, cwd: str, sandbox: str = "workspace-write",
                              queue_seconds=queue_seconds)
         if proc.returncode != 0:
             blob = (stderr or stdout).strip()
+            reported = _reported_failure(stdout)
+            detail = f"{reported}\n{blob[-500:]}" if reported else blob[-800:]
             cleanup_output()
-            raise CodexError(f"codex exec failed (exit {proc.returncode}): {blob[-800:]}"
+            raise CodexError(f"codex exec failed (exit {proc.returncode}): {detail}"
                              + _diagnostic(blob), seconds=seconds,
                              tokens=_usage_from_events(stdout)["total_tokens"],
                              queue_seconds=queue_seconds)
@@ -400,7 +421,7 @@ def run_builder(ticket: dict, worktree: str, model: str | None = None) -> dict:
     from . import agents_live, sandbox as ticket_sandbox
     log = ticket_sandbox.transcript_path(ticket["id"], ticket["execution"].get("attempt", 1),
                                          "builder-log")
-    prompt = agents_live.builder_prompt(ticket) + _sandbox_verification_rule()
+    prompt = agents_live.builder_prompt(ticket, worktree) + _sandbox_verification_rule()
     return run_codex(prompt, worktree, sandbox="workspace-write", model=model,
                      timeout=agents_live.step_timeout(ticket, default_timeout()),
                      log=log, ticket_id=ticket["id"])
@@ -414,7 +435,9 @@ def run_reviewer(ticket: dict, worktree: str, diff: str, model: str | None = Non
                     sandbox="read-only", model=model,
                     timeout=agents_live.step_timeout(ticket, default_timeout()),
                     log=log, ticket_id=ticket["id"])
-    return {**res, "verdict": agents_live.parse_verdict(res["text"]), "notes": res["text"]}
+    return {**res, "verdict": agents_live.parse_verdict(
+                res["text"], explicit_approval=agents_live.needs_explicit_approval(ticket, diff)),
+            "notes": res["text"]}
 
 
 def run_recovery(ticket: dict, worktree: str, issue: str,
