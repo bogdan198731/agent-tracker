@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from orchestrator import planner
+from orchestrator import planner, smoke
 
 
 class ParsePlan(unittest.TestCase):
@@ -229,9 +229,10 @@ class PlannerStackSelection(unittest.TestCase):
             self.assertEqual(len(prompts), 2)
             self.assertIn("choosing the implementation stack", prompts[0])
             self.assertEqual(tickets[0]["spec"]["stack"], "node")
+            # tests and build, then the app itself must start (orchestrator/smoke.py)
             self.assertEqual([x["run"] for x in tickets[0]["acceptance"]
                               if x.get("stage") == "verify"],
-                             ["npm run test", "npm run build"])
+                             ["npm run test", "npm run build", smoke.item()["run"]])
             self.assertEqual(tickets[1]["blocked_by"], ["AUTO-1-1"])
 
     def test_planner_selected_stack_requires_target_folder(self):

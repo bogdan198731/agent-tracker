@@ -143,9 +143,15 @@ def _run_stage(ticket: dict, stage: str, cwd: Path | None = None) -> tuple[bool,
     failures: list[str] = []
     for item in ticket["acceptance"]:
         item_stage = item.get("stage") or ("setup" if item.get("kind") == "setup" else "verify")
-        if item_stage != stage or item.get("kind") not in ("setup", "command", "test"):
+        if item_stage != stage or item.get("kind") not in ("setup", "command", "test", "smoke"):
             continue
         if item.get("when_present") and not (folder / item["when_present"]).exists():
+            continue
+        if item.get("kind") == "smoke":   # start the built app itself (orchestrator/smoke.py)
+            from . import smoke
+            ok, report = smoke.run(item, folder)
+            if not ok:
+                failures.append(f"$ {item.get('run')}\n{report[-1500:]}")
             continue
         try:
             check = _run_item(item, folder)

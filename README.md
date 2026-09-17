@@ -57,6 +57,19 @@ human approval. The **target folder** is the git repo a *live* run generates cod
 different projects in the same fleet. A task with a target folder gets that project's
 real lint/test/build scripts; unknown stacks are rejected until explicitly configured.
 
+A green test suite written by the builder does not prove the app works, so Node, Astro
+and Angular projects also get a **run check** after their build (`orchestrator/smoke.py`).
+A built page (`dist/`, `build/`, `out/`, Angular's `dist/<app>/browser/`) is served
+locally and opened in the headless Chrome or Edge already installed. Uncaught exceptions,
+console errors, failed requests and an empty page all fail the check. Otherwise the app's
+`start`/`dev` script, `bin` or `main` is started with stdin closed and a free `PORT`. It
+passes when it answers HTTP, keeps running, or exits cleanly after printing output, and
+fails when it crashes or a declared entry exits having done nothing. No extra downloads;
+set `AGENT_TRACKER_BROWSER` to pick a browser. In `.agent-tracker.json`, `"smoke": true`
+opts in, and an object pins `target` (`auto`, `web`, `process`), `command`, `dirs` or
+`timeout`. Acceptance is fixed when a ticket is created, so older tickets keep their
+original gates.
+
 The folder must be an existing, detectable project (Python, Node, Astro, Angular, Maven,
 Gradle, Rust, or Go), or contain an explicit `.agent-tracker.json` based on
 `.agent-tracker.example.json`. Its real package scripts/toolchain become the setup and

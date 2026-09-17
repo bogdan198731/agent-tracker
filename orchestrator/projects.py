@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
+from . import smoke
+
 
 CONFIG_NAME = ".agent-tracker.json"
 KNOWN_STACKS = {"angular", "astro", "node", "python", "maven", "gradle", "rust", "go"}
@@ -70,17 +72,22 @@ class ProjectProfile:
     shared_files: tuple[str, ...] = ()
     markers: tuple[str, ...] = ()
     configured: bool = False
+    # The run-the-app gate (orchestrator/smoke.py), after every check: a green test
+    # suite written by the builder does not prove the app starts.
+    smoke: dict | None = None
 
     def acceptance(self) -> list[dict]:
         return [*[dict(item) for item in self.setup],
                 *[dict(item) for item in self.checks],
+                *([dict(self.smoke)] if self.smoke else []),
                 {"kind": "review", "approver": "agent:reviewer"}]
 
     def facts(self) -> str:
         checks = ", ".join(item["run"] for item in self.checks) or "none configured"
         setup = ", ".join(item["run"] for item in self.setup) or "none"
         shared = ", ".join(self.shared_files) or "none detected"
-        return (f"Stack: {self.stack}\nSetup: {setup}\nRequired checks: {checks}\n"
+        run_check = f"\nRun check: {self.smoke['run']}" if self.smoke else ""
+        return (f"Stack: {self.stack}\nSetup: {setup}\nRequired checks: {checks}{run_check}\n"
                 f"Shared integration files: {shared}")
 
     @property
@@ -146,7 +153,7 @@ def _new_profile(root: Path, stack: str) -> ProjectProfile:
         return ProjectProfile(stack, root, (setup,),
                               tuple(_command(["npm", "run", name], timeout=600)
                                     for name in check_names),
-                              shared, ("new project",))
+                              shared, ("new project",), smoke=smoke.item())
     if stack == "python":
         return ProjectProfile(stack, root, (),
                               (_command([os.environ.get("PYTHON", "python"), "-m",
@@ -198,7 +205,7 @@ def _node_profile(root: Path, package: dict, scripts: dict) -> ProjectProfile:
                          f"add one or configure {CONFIG_NAME}")
     shared = tuple(path for path in candidates if (root / path).exists())
     return ProjectProfile(stack, root, _node_setup(root), tuple(checks), shared,
-                          ("package.json",))
+                          ("package.json",), smoke=smoke.item())
 
 
 def _python_profile(root: Path) -> ProjectProfile:
@@ -230,7 +237,36 @@ def _configured_profile(root: Path) -> ProjectProfile:
         raise ValueError(f"{path} must define at least one check")
     shared = tuple(str(x) for x in (cfg.get("shared_files") or []))
     validate_files(shared, stack)
-    return ProjectProfile(stack, root, setup, checks, shared, (CONFIG_NAME,), True)
+    return ProjectProfile(stack, root, setup, checks, shared, (CONFIG_NAME,), True,
+                          smoke=_configured_smoke(cfg.get("smoke"), stack))
+
+
+def _configured_smoke(value, stack: str) -> dict | None:
+    """`"smoke": true` detects how to run the app; an object pins the target
+    ("auto", "web" or "process"), a `command` array, page `dirs`, or a `timeout`.
+    Operator configs opt in explicitly, so an absent key adds no gate."""
+    if value in (None, False):
+        return None
+    if value is True:
+        return smoke.item()
+    if not isinstance(value, dict):
+        raise ValueError(f"{CONFIG_NAME}: smoke must be true, false or an object")
+    target = value.get("target", "auto")
+    if target not in ("auto", "web", "process"):
+        raise ValueError(f"{CONFIG_NAME}: smoke.target must be auto, web or process")
+    command = value.get("command")
+    if command is not None and not (isinstance(command, list) and command
+                                    and all(isinstance(x, str) for x in command)):
+        raise ValueError(f"{CONFIG_NAME}: smoke.command must be a string array")
+    dirs = value.get("dirs")
+    if dirs is not None:
+        if not (isinstance(dirs, list) and all(isinstance(x, str) for x in dirs)):
+            raise ValueError(f"{CONFIG_NAME}: smoke.dirs must be a string array")
+        validate_files(dirs, stack)
+    timeout = value.get("timeout")
+    if timeout is not None and not (isinstance(timeout, int) and 10 <= timeout <= 1800):
+        raise ValueError(f"{CONFIG_NAME}: smoke.timeout must be 10-1800 seconds")
+    return smoke.item(target=target, command=command, dirs=dirs, timeout=timeout)
 
 
 def detect(root: str | Path | None, stack_hint: str | None = None,
