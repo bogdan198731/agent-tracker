@@ -13,3 +13,6 @@ sandboxes/
 toyrepo/
 webproject/
 openai_demo_repo/
+
+# Archived boards: run transcripts kept when a board is archived (ui/server.py).
+archives/

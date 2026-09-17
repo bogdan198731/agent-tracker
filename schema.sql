@@ -181,6 +181,16 @@ create table lint_rules (
   created_at    timestamptz not null default now()
 );
 
+-- A whole board kept before starting a new one (ui/server.py archive_board): every
+-- board table's rows as they were, plus a summary for listing. Reset keeps nothing.
+create table board_archives (
+  id          serial primary key,
+  name        text not null,
+  archived_at timestamptz not null default now(),
+  summary     jsonb not null default '{}'::jsonb,
+  data        jsonb not null
+);
+
 -- ---------------------------------------------------------------------------
 -- Invariant enforcement: state + execution are system-owned
 -- ---------------------------------------------------------------------------

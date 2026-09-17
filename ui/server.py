@@ -735,10 +735,14 @@ def load_demo(conn) -> None:
     conn.commit()
 
 
+# Every table that belongs to a board, children before the tickets they reference.
+BOARD_TABLES = ("events", "transitions_log", "spend_ledger", "kb_entries", "lint_rules", "tickets")
+ARCHIVES = sandbox.ROOT / "archives"
+
+
 def reset(conn) -> None:
     with conn.cursor() as cur:
-        for table in ("events", "transitions_log", "spend_ledger",
-                      "kb_entries", "lint_rules", "tickets"):
+        for table in BOARD_TABLES:
             cur.execute(f"delete from {table}")
     conn.commit()
     # Ticket ids restart after a reset (EPIC-1, ...), so run artifacts of the DELETED
@@ -748,6 +752,100 @@ def reset(conn) -> None:
         if d.exists():
             for child in d.iterdir():
                 shutil.rmtree(child, ignore_errors=True)
+
+
+def _archive_summary(tables: dict) -> dict:
+    tickets = [t for t in tables["tickets"] if t.get("type") != "epic"]
+    states: dict[str, int] = {}
+    for ticket in tickets:
+        states[ticket["state"]] = states.get(ticket["state"], 0) + 1
+    times = sorted(str(e["created_at"]) for e in tables["events"] if e.get("created_at"))
+    return {"tickets": len(tickets), "states": states,
+            "epics": [{"id": t["id"], "title": t["title"]}
+                      for t in tables["tickets"] if t.get("type") == "epic"][:50],
+            "events": len(tables["events"]),
+            "spend_usd": round(sum(float(r.get("usd") or 0) for r in tables["spend_ledger"]), 4),
+            "first_event": times[0] if times else None, "last_event": times[-1] if times else None}
+
+
+def archive_board(conn, data: dict) -> dict:
+    """Keep the whole board, then start a new one (Reset keeps nothing).
+
+    Every board table's rows are saved as one board_archives row. Each live git
+    sandbox's work, uncommitted edits included, is committed and tagged in its
+    project repo as archive/board-<n>/<ticket>, and run transcripts move to
+    archives/board-<n>/runs. Then the board is cleared like a reset. Registered
+    agents and their reputation are not part of a board and stay."""
+    if _run_state["sim"] or _run_state["live"]:
+        running = "a run" if _run_state["sim"] else "builds of " + ", ".join(sorted(_run_state["live"]))
+        raise ValueError(f"{running} is in progress; wait for it to finish or stop it, then archive")
+    name = " ".join(str(data.get("name") or "").split())[:120] or time.strftime("Board %Y-%m-%d %H:%M")
+    import shutil
+    with conn.cursor(row_factory=dict_row) as cur:
+        tables = {}
+        for table in BOARD_TABLES:
+            cur.execute(f"select coalesce(json_agg(row_to_json(x)), '[]'::json) as rows from {table} x")
+            tables[table] = cur.fetchone()["rows"]
+        summary = _archive_summary(tables)
+        cur.execute("""insert into board_archives (name, summary, data)
+                       values (%s, %s::jsonb, %s::jsonb) returning id""",
+                    (name, json.dumps(summary), json.dumps(tables, default=str)))
+        archive_id = cur.fetchone()["id"]
+
+        tags, problems = [], []
+        for ticket in tables["tickets"]:
+            if not sandbox.worktree_path(ticket["id"]).is_dir():
+                continue
+            try:
+                tag = sandbox.archive(ticket, tag=f"archive/board-{archive_id}/{ticket['id'].lower()}")
+            except Exception as exc:  # noqa: BLE001 — one stuck sandbox must not lose the archive
+                problems.append(f"{ticket['id']}: {exc}")
+                continue
+            if tag:
+                tags.append({"ticket": ticket["id"], "repo": str(sandbox.repo_for(ticket)), "tag": tag})
+        runs = ARCHIVES / f"board-{archive_id}" / "runs"
+        moved = 0
+        if sandbox.RUNS.is_dir():
+            for child in list(sandbox.RUNS.iterdir()):
+                runs.mkdir(parents=True, exist_ok=True)
+                try:
+                    shutil.move(str(child), str(runs / child.name))
+                    moved += 1
+                except OSError as exc:
+                    problems.append(f"transcripts {child.name}: {exc}")
+        summary.update(sandbox_tags=tags, transcripts=str(runs) if moved else None,
+                       problems=problems)
+        cur.execute("update board_archives set summary = %s::jsonb where id = %s",
+                    (json.dumps(summary), archive_id))
+        for table in BOARD_TABLES:
+            cur.execute(f"delete from {table}")
+    conn.commit()
+    # Anything left in sandboxes/ (a plain-folder snapshot, a stale directory) belongs
+    # to tickets that no longer exist, exactly as after a reset.
+    if sandbox.SANDBOXES.exists():
+        for child in sandbox.SANDBOXES.iterdir():
+            shutil.rmtree(child, ignore_errors=True)
+    return {"id": archive_id, "name": name, **summary}
+
+
+def list_archives(conn) -> list[dict]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("select id, name, archived_at, summary from board_archives order by id desc")
+        return [dict(row) for row in cur.fetchall()]
+
+
+def archive_export(conn, archive_id: str) -> tuple[str, dict]:
+    """One archived board as a downloadable document: (file name, contents)."""
+    if not str(archive_id).isdigit():
+        raise ValueError("archive id must be a number")
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("select id, name, archived_at, summary, data from board_archives where id = %s",
+                    (int(archive_id),))
+        row = cur.fetchone()
+    if row is None:
+        raise ValueError(f"no archived board {archive_id}")
+    slug = "".join(c if c.isalnum() else "-" for c in row["name"].lower()).strip("-")[:60] or "board"
+    return f"board-{row['id']}-{slug}.json", dict(row)
 
 
 def _drop_dead_dependencies(cur, ticket: dict) -> list[str]:
@@ -1063,10 +1161,12 @@ def start_epic_build(conn, epic_id: str) -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str, headers: dict | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1107,6 +1207,19 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/analytics":
             with psycopg.connect(DSN) as conn:
                 self._json(analytics(conn))
+        elif path == "/api/archives":
+            with psycopg.connect(DSN) as conn:
+                self._json({"ok": True, "archives": list_archives(conn)})
+        elif path == "/api/archive/download":
+            try:
+                with psycopg.connect(DSN) as conn:
+                    filename, document = archive_export(
+                        conn, parse_qs(urlparse(self.path).query).get("id", [""])[0])
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)}, status=404)
+                return
+            self._send(200, json.dumps(document, default=str, indent=1).encode(), "application/json",
+                       {"Content-Disposition": f'attachment; filename="{filename}"'})
         else:
             self._send(404, b"not found", "text/plain")
 
@@ -1149,6 +1262,8 @@ class Handler(BaseHTTPRequestHandler):
                     load_demo(conn); self._json({"ok": True})
                 elif path == "/api/reset":
                     reset(conn); self._json({"ok": True})
+                elif path == "/api/archive":
+                    self._json({"ok": True, **archive_board(conn, self._body())})
                 elif path == "/api/resolve":
                     resolve(conn, qs.get("id", [""])[0]); self._json({"ok": True})
                 elif path == "/api/ticket/update":

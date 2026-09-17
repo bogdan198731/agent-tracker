@@ -45,6 +45,15 @@ create table if not exists lint_rules (
   created_at    timestamptz not null default now()
 );
 
+-- archived boards: every board table's rows kept before starting a new board
+create table if not exists board_archives (
+  id          serial primary key,
+  name        text not null,
+  archived_at timestamptz not null default now(),
+  summary     jsonb not null default '{}'::jsonb,
+  data        jsonb not null
+);
+
 -- spend attribution by role (builder | reviewer | recovery) for analytics
 alter table spend_ledger add column if not exists role text not null default 'builder';
 
@@ -172,8 +181,8 @@ def main() -> None:
             cur.execute(DDL)
         ollama = register_ollama(conn)
         conn.commit()
-        print("migrations applied (agent types and hooks, Codex agent, lint rules, "
-              "spend roles, recovery transitions, dead-dependency escalation)")
+        print("migrations applied (agent types and hooks, Codex agent, lint rules, board "
+              "archives, spend roles, recovery transitions, dead-dependency escalation)")
         if ollama:
             print(f"Ollama agent ready ({ollama['model']})")
 

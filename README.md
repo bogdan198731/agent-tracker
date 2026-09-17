@@ -19,6 +19,14 @@ docker compose up -d
 python -m ui.server            # http://localhost:8000
 ```
 
+To start a new board without losing the old one, choose **⋯ → Archive board & start
+new…**. It refuses while a run is in progress. It saves every ticket, event, transition,
+spend record, learned rule and KB entry as one `board_archives` row, and commits and tags
+each live git sandbox's work in its project as `archive/board-<n>/<ticket>`. It then moves
+run transcripts to `archives/board-<n>/runs/` and clears the board; registered agents stay.
+**⋯ → Archived boards…** lists past boards with a JSON download. **Reset board…** still
+deletes everything.
+
 Open the page, choose **⋯ → Replace board with demo…** (it asks first, because loading the
 demo clears the board), then press **Run**, and watch seven tickets flow across the
 board in real time: a clean ship, a CI retry, a review bounce, a file conflict that

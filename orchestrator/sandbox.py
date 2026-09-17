@@ -298,14 +298,15 @@ def remove(ticket_id: str, repo: Path = TOYREPO) -> None:
     _git(["branch", "-D", branch_name(ticket_id)], repo)  # merged; keep the repo tidy
 
 
-def archive(ticket: dict) -> str | None:
+def archive(ticket: dict, tag: str | None = None) -> str | None:
     """Preserve an abandoned ticket's work, then remove its sandbox.
 
     Any uncommitted edits left in the frozen worktree are committed, the branch
     head is tagged archive/<ticket-id> (so the commits survive branch deletion
     and GC), and the worktree + branch are removed. Returns the tag name, or
     None when there was nothing to preserve. Plain (non-git) folders are never
-    touched — there the work lives in the user's folder itself."""
+    touched — there the work lives in the user's folder itself. A board archive
+    passes its own `tag` so each board's work keeps a distinct name."""
     repo = repo_for(ticket)
     if not is_git_repo(repo):
         return None
@@ -320,7 +321,7 @@ def archive(ticket: dict) -> str | None:
     if head.returncode != 0:              # no branch (sim ticket, or already gone)
         remove(tid, repo)                 # still drop any stray worktree metadata
         return None
-    tag = f"archive/{tid.lower()}"
+    tag = tag or f"archive/{tid.lower()}"
     # -f: ticket ids restart after a UI reset, so a namesake from a previous
     # board may have left a stale archive tag in the target repo.
     _git(["tag", "-f", tag, head.stdout.strip()], repo)

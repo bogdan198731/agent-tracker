@@ -334,6 +334,11 @@
   .hook-form-row { display: grid; grid-template-columns: minmax(0,1fr) 110px; gap: 8px; }
   .modal.narrow { max-width: 520px; }
   .dialog-title { font-size: 16px; margin: 0 36px 4px 0; }
+  .archive-row { border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; margin-top: 8px; }
+  .archive-row .an { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
+  .archive-row .an b { font-size: 13px; }
+  .archive-row .meta { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .archive-row a { font-size: 12px; }
   .feed { max-height: 340px; overflow-y: auto; }
   .ev { display: flex; gap: 8px; padding: 4px 0; font-size: 12px; border-bottom: 1px solid #1e232e; align-items: baseline; }
   .ev:last-child { border-bottom: none; }
@@ -463,6 +468,8 @@
   <details class="menu" id="more">
     <summary aria-label="More board actions" title="More board actions">⋯</summary>
     <div class="menu-list">
+      <button id="btn-archive">Archive board &amp; start new…<small>keeps every ticket, event and run, then clears the board</small></button>
+      <button id="btn-archives">Archived boards…<small>past boards to download</small></button>
       <button id="btn-demo" class="danger">Replace board with demo…<small>clears every ticket first</small></button>
       <button id="btn-reset" class="danger">Reset board…<small>deletes all tickets, events and runs</small></button>
     </div>
@@ -549,6 +556,16 @@
     </div>
   </div>
 </section>
+
+<div class="modal-bg" id="archives-modal" onclick="closeArchives()">
+  <div class="modal narrow" onclick="event.stopPropagation()">
+    <button class="modal-x" onclick="closeArchives()" aria-label="close">&times;</button>
+    <h2 class="dialog-title">Archived boards</h2>
+    <div class="hint">Each archive keeps a board's tickets, events, spend and learned rules. Sandbox work is kept as a git tag in its project, and transcripts are in the tracker's archives folder.</div>
+    <div class="msg" id="archive-msg" role="status"></div>
+    <div id="archive-list"></div>
+  </div>
+</div>
 
 <div class="modal-bg" id="register-modal" onclick="closeRegister()">
   <div class="modal narrow" onclick="event.stopPropagation()">
@@ -975,7 +992,7 @@ window.toggleCol = s => {
   if(lastState) render(lastState);
 };
 document.addEventListener("keydown", e => {
-  if(e.key==="Escape"){ closeTicket(); closeNew(); closeRegister(); $("#more").open = false; }
+  if(e.key==="Escape"){ closeTicket(); closeNew(); closeRegister(); closeArchives(); $("#more").open = false; }
 });
 document.addEventListener("click", e => {
   const menu = $("#more");
@@ -1667,6 +1684,45 @@ $("#btn-reset").onclick = async()=>{
   if(!window.confirm("Reset the board?\nThis permanently deletes every ticket, event, spend record, learned rule and run transcript, and removes all sandboxes.")) return;
   prev={}; prevSeq=0; await api("/api/reset","POST"); tickPoll();
 };
+// Archive keeps the board (Reset does not): asking for its name is the confirmation.
+$("#btn-archive").onclick = async()=>{
+  $("#more").open = false;
+  const name = window.prompt("Archive this board and start a new one?\n"
+    + "Tickets, events, spend and transcripts are kept, and each sandbox's work is saved as a git tag in its project. Agents stay.\n\n"
+    + "Name for the archive:", `Board ${new Date().toISOString().slice(0, 10)}`);
+  if(name === null) return;
+  const j = await postJSON("/api/archive", {name});
+  if(!j.ok){ window.alert("Could not archive the board: " + (j.error || "unknown error")); return; }
+  prev={}; prevSeq=0; tickPoll();
+  await openArchives(`Archived "${j.name}". The board is empty and ready for new work.`);
+};
+$("#btn-archives").onclick = ()=>{ $("#more").open = false; openArchives(); };
+
+function renderArchives(list){
+  return (list||[]).map(a => {
+    const s = a.summary || {};
+    const states = Object.entries(s.states||{}).map(([k, v]) => `${v} ${k.replace(/_/g, " ")}`).join(" · ");
+    const epics = (s.epics||[]).map(e => e.title).join(", ");
+    const tags = (s.sandbox_tags||[]).length;
+    return `<div class="archive-row"><div class="an"><b>${esc(a.name)}</b>
+        <a href="/api/archive/download?id=${encodeURIComponent(a.id)}" download>Download JSON</a></div>
+      <div class="meta">${esc(String(a.archived_at||"").slice(0, 16).replace("T", " "))} · ${esc(s.tickets||0)} tickets · ${esc(s.events||0)} events · $${esc(s.spend_usd||0)}</div>
+      ${states ? `<div class="meta">${esc(states)}</div>` : ""}
+      ${epics ? `<div class="meta">Epics: ${esc(epics)}</div>` : ""}
+      ${tags ? `<div class="meta">${esc(tags)} sandbox(es) kept as git tags archive/board-${esc(a.id)}/…</div>` : ""}
+      ${(s.problems||[]).length ? `<div class="meta">Not kept: ${esc(s.problems.join("; "))}</div>` : ""}
+    </div>`;
+  }).join("") || `<div class="empty">No archived boards yet.</div>`;
+}
+async function openArchives(message){
+  $("#archives-modal").classList.add("show");
+  const msg = $("#archive-msg");
+  msg.className = "msg ok"; msg.textContent = message || "";
+  const j = await api("/api/archives").catch(() => ({ok:false, error:"server unreachable"}));
+  if(!j.ok){ msg.className = "msg err"; msg.textContent = j.error || "could not load archived boards"; return; }
+  $("#archive-list").innerHTML = renderArchives(j.archives);
+}
+window.closeArchives = () => { $("#archives-modal").classList.remove("show"); };
 
 // One poll at a time. A fixed interval kept firing while requests stalled (for
 // example across a server restart), piling up requests until the browser's

@@ -141,6 +141,36 @@ test('load demo and reset both confirm before wiping the board', async () => {
   }
 });
 
+test('archive asks for a name, keeps the board on cancel, and explains a refusal', async () => {
+  const p = page();
+  const posts = [];
+  p.ctx.fetch = async (url, init) => {
+    if (init && init.method === 'POST') posts.push({url, body: JSON.parse(init.body)});
+    return {json: async () => (url === '/api/archive' ? {ok: false, error: 'builds of UI-2 is in progress'}
+                                                      : {ok: true, archives: []})};
+  };
+  const alerts = [];
+  p.ctx.alert = message => alerts.push(message);
+  p.ctx.prompt = () => null;
+  await p.node('#btn-archive').onclick();
+  assert.deepEqual(posts, [], 'archive ran without a name');
+  p.ctx.prompt = () => 'Pokemon sprint 1';
+  await p.node('#btn-archive').onclick();
+  assert.deepEqual(posts, [{url: '/api/archive', body: {name: 'Pokemon sprint 1'}}]);
+  assert.match(alerts[0], /in progress/);
+});
+
+test('the archived boards list escapes every value', () => {
+  const p = page();
+  const EVIL = '<img src=x onerror=alert(1)>';
+  const html = p.ctx.renderArchives([{id: 1, name: EVIL, archived_at: EVIL, summary: {
+    tickets: EVIL, events: 2, spend_usd: EVIL, states: {[EVIL]: 1}, epics: [{title: EVIL}],
+    sandbox_tags: [{tag: EVIL}], problems: [EVIL]}}]);
+  assert.ok(!html.includes('<img'), html);
+  assert.match(html, /Download JSON/);
+  assert.match(p.ctx.renderArchives([]), /No archived boards yet/);
+});
+
 test('a failed calibration reads as untrusted, not as a healthy agent', () => {
   const p = page();
   p.ctx.render(board({agents: [{id: 'gpt-builder', model: 'gpt-4o', rep: '1.00',
