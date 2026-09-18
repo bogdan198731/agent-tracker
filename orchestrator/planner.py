@@ -20,6 +20,7 @@ from pathlib import Path
 from orchestrator import projects
 
 DIFFICULTIES = {"easy", "medium", "hard"}
+KINDS = ("foundation", "slice", "integration")
 PLANNER_STACK = "planner"
 UI_TEMPLATE_KIND = "ui_template"
 UI_TEMPLATE_LAYOUTS = {
@@ -195,30 +196,44 @@ def decomposition_prompt(goal: str, repo: str | None = None, max_tickets: int = 
                         for a in (answers or []) if (a.get("a") or "").strip())
     bootstrap = projects.bootstrap_files(profile) if profile else ()
     new_project_rule = (
-        "\nThis repository is empty. The FIRST ticket must scaffold the project and own "
-        f"at least one bootstrap file ({', '.join(bootstrap)}), with blocked_by: []. "
-        "Every other ticket must be blocked by that scaffold ticket; after it merges, "
-        "independent feature tickets may run in parallel.\n" if bootstrap else "")
+        "\nThis repository is empty, so the foundations ticket also scaffolds the project "
+        f"and must own at least one bootstrap file ({', '.join(bootstrap)}).\n"
+        if bootstrap else "")
     return (
         "You are the planner in an agent-run issue tracker. Decompose the epic below "
-        "into a small set of independent, buildable tickets that AI agents will "
-        "implement — in parallel where possible.\n\n"
+        "into the FEWEST tickets that deliver it. Separate AI agents build the tickets, "
+        "and every handoff loses context, so split only where parts are truly separate. "
+        "Each ticket must be small enough for one agent to finish in one run.\n\n"
         f"## Epic\n{goal}\n"
         + (f"\n## Target repo\n{repo}\n" if repo else "")
         + (f"\n## Verified project facts (binding)\n{projects.describe(profile)}\n"
            if profile else "")
         + (f"\n## Decisions (binding — the human answered these)\n{decided}\n" if decided else "")
+        + "\n## Plan shape (the harness enforces it)\n"
+        "- A small epic is ONE slice ticket. Otherwise:\n"
+        '- First, one "foundation" ticket settles everything the other tickets share, so '
+        "nobody has to guess: the language and module style, the shared data types with "
+        "their exact names and ids, the file layout, the entry point with one extension "
+        "point each slice registers into (so slices mostly add their own files), and the "
+        "test setup. Its goal names these contracts concretely. In an existing repo it "
+        "adds only what is missing.\n"
+        '- Then "slice" tickets. Each delivers one behavior a user can see or call, END TO '
+        "END: its logic, its screen or API, its wiring and its tests. Never split by layer "
+        "(logic in one ticket, its screen in another).\n"
+        '- With two or more slices, the last ticket is the "integration" ticket. It depends '
+        "on every slice, owns the remaining wiring, and its goal states the complete user "
+        "journey that must work end to end.\n"
         + new_project_rule
         + f"\nReturn ONLY a JSON array (no prose, no markdown) of at most {max_tickets} "
-        'tickets. Each element is an object: {"title": short label, "goal": one '
-        'outcome-oriented sentence a test could check, "files": [file paths this '
-        'ticket will create or edit], "shared_files": [integration entrypoints from '
-        'the verified facts this ticket must edit], "difficulty": "easy"|"medium"|"hard", '
-        '"blocked_by": [titles of tickets that must finish first]}. Give each ticket a '
-        "distinct file footprint so they can run in parallel; use blocked_by only for "
-        "real dependencies (e.g. a CLI that imports modules built by other tickets). "
-        "Never invent paths from a different framework. Put shared routing/composition "
-        "changes in a final integration ticket that depends on the component tickets."
+        'tickets. Each element is an object: {"kind": "foundation"|"slice"|"integration", '
+        '"title": short label, "goal": outcome-oriented sentences a test could check, '
+        'ending with what "done" looks like, "files": [file paths this ticket will create '
+        'or edit], "shared_files": [integration entrypoints from the verified facts this '
+        'ticket must edit], "difficulty": "easy"|"medium"|"hard", "blocked_by": [titles '
+        "of tickets that must finish first]}. The harness makes every ticket depend on "
+        "the foundation and the integration ticket depend on every slice; use blocked_by "
+        "between slices only for a real dependency. Never invent paths from a different "
+        "framework."
     )
 
 
@@ -233,26 +248,55 @@ def parse_plan(text: str) -> list[dict]:
     return plan
 
 
+def _shape(proposed: list[dict], bootstrap: set[str]) -> list[dict]:
+    """Enforce the plan shape: foundation first, slices, integration last.
+
+    Parallel tickets planned up front each guess the contracts they share (ids,
+    module style, how pieces register), and a vertical slice beats a layer: EPIC-2's
+    ten layered tickets each passed while the game they formed was never wired. So
+    every ticket waits for the foundation that settles those contracts, and one
+    integration ticket, which waits for every slice, owns the whole journey."""
+    tickets = [dict(p, kind=p.get("kind") if p.get("kind") in KINDS else "slice") for p in proposed]
+    if bootstrap and not any(t["kind"] == "foundation" for t in tickets):
+        # an older-style scaffold ticket (unblocked, owning a bootstrap file) is the foundation
+        for t in tickets:
+            if bootstrap & set(t.get("files") or []) and not (t.get("blocked_by") or []):
+                t["kind"] = "foundation"
+                break
+    foundations = [t for t in tickets if t["kind"] == "foundation"]
+    integrations = [t for t in tickets if t["kind"] == "integration"]
+    slices = [t for t in tickets if t["kind"] == "slice"]
+    if len(foundations) > 1 or len(integrations) > 1:
+        raise ValueError("a plan has at most one foundation ticket and one integration ticket")
+    if bootstrap and not (foundations and bootstrap & set(foundations[0].get("files") or [])):
+        raise ValueError("a new project plan needs a foundation ticket that scaffolds it by owning "
+                         f"one of: {', '.join(sorted(bootstrap))}")
+    if len(slices) >= 2 and not (foundations and integrations):
+        raise ValueError(f"a plan with {len(slices)} slices needs a foundation ticket first and "
+                         "an integration ticket last, so shared contracts are settled before the "
+                         "slices and one ticket owns the whole journey")
+    if integrations and not slices:
+        raise ValueError("an integration ticket needs slices to integrate")
+
+    foundation = foundations[0].get("title") if foundations else None
+    for t in slices:
+        t["blocked_by"] = list(dict.fromkeys(
+            ([foundation] if foundation else []) + list(t.get("blocked_by") or [])))
+    if foundations:
+        foundations[0]["blocked_by"] = []
+    if integrations:
+        integrations[0]["blocked_by"] = [t.get("title") for t in [*foundations, *slices]]
+    return [*foundations, *slices, *integrations]
+
+
 def build_tickets(epic_id: str, proposed: list[dict], repo: str | None = None,
                   profile: projects.ProjectProfile | None = None) -> list[dict]:
-    """Turn proposed tickets into insertable rows: stable ids, resolved dependency
-    links (title -> id), footprints, a real-or-trivial acceptance gate."""
+    """Turn proposed tickets into insertable rows: the enforced plan shape, stable
+    ids, resolved dependency links (title -> id), footprints, and the gate."""
     if repo and profile is None:
         profile = projects.detect(repo)
     profile = profile or projects.ProjectProfile("unspecified", None)
-    bootstrap = set(projects.bootstrap_files(profile))
-    if bootstrap:
-        candidates = [p for p in proposed
-                      if bootstrap & set(p.get("files") or []) and not (p.get("blocked_by") or [])]
-        if not candidates:
-            raise ValueError("a new project plan needs an unblocked scaffold ticket owning "
-                             f"one of: {', '.join(sorted(bootstrap))}")
-        scaffold_title = candidates[0].get("title")
-        proposed = [dict(p) for p in proposed]
-        for p in proposed:
-            if _norm(p.get("title")) != _norm(scaffold_title):
-                p["blocked_by"] = list(dict.fromkeys(
-                    [scaffold_title, *(p.get("blocked_by") or [])]))
+    proposed = _shape(proposed, set(projects.bootstrap_files(profile)))
     ids = {_norm(p.get("title")): f"{epic_id}-{i}" for i, p in enumerate(proposed, 1)}
     out = []
     for i, p in enumerate(proposed, 1):
@@ -264,7 +308,7 @@ def build_tickets(epic_id: str, proposed: list[dict], repo: str | None = None,
         projects.validate_files([*files, *shared], profile.stack)
         known_shared = set(profile.shared_files)
         shared = list(dict.fromkeys([*shared, *(f for f in files if f in known_shared)]))
-        spec = {"goal": p["goal"].strip(),
+        spec = {"goal": p["goal"].strip(), "kind": p["kind"],
                 "difficulty": p.get("difficulty") if p.get("difficulty") in DIFFICULTIES else "medium",
                 "files": files,
                 "stack": profile.stack,
@@ -295,8 +339,16 @@ def plan(epic_id: str, goal: str, propose_fn, repo: str | None = None,
     else:
         hint = stack_hint or projects.hint_from_answers(answers)
     profile = projects.detect(repo, hint) if repo else None
-    text = propose_fn(decomposition_prompt(goal, repo, max_tickets, answers, profile))
-    tickets = build_tickets(epic_id, parse_plan(text), repo, profile)
+    prompt = decomposition_prompt(goal, repo, max_tickets, answers, profile)
+    try:
+        tickets = build_tickets(epic_id, parse_plan(propose_fn(prompt)), repo, profile)
+    except ValueError as first:   # one corrected attempt, told exactly what was wrong
+        retry = (f"{prompt}\n\n## Your previous plan was rejected\n{first}\n"
+                 "Return the corrected JSON array only.")
+        try:
+            tickets = build_tickets(epic_id, parse_plan(propose_fn(retry)), repo, profile)
+        except ValueError as second:
+            raise ValueError(f"the planner's plan was rejected twice: {second}") from second
     decisions = normalize_answers(answers)
     if decisions:
         for ticket in tickets:
@@ -315,13 +367,19 @@ def sim_interview(_prompt: str) -> str:
 
 
 def sim_propose(_prompt: str) -> str:
-    """Deterministic stand-in for a model — a fixed 3-ticket plan with one dependency.
-    Independent modules run in parallel; the CLI is blocked_by both."""
+    """Deterministic stand-in for a model — the enforced shape: a foundation that
+    settles the shared contract, two slices that build on it in parallel, and an
+    integration ticket that owns the whole journey."""
     return json.dumps([
-        {"title": "add module", "goal": "implement add(a, b) in addmod.py",
-         "files": ["addmod.py"], "difficulty": "easy", "blocked_by": []},
-        {"title": "sub module", "goal": "implement sub(a, b) in submod.py",
-         "files": ["submod.py"], "difficulty": "easy", "blocked_by": []},
-        {"title": "cli", "goal": "cli.py imports add and sub and dispatches on argv",
-         "files": ["cli.py"], "difficulty": "medium", "blocked_by": ["add module", "sub module"]},
+        {"kind": "foundation", "title": "calculator core",
+         "goal": "calc/__init__.py defines OPERATIONS, a dict from operator name to "
+                 "function, that operation modules register into",
+         "files": ["calc/__init__.py"], "difficulty": "easy", "blocked_by": []},
+        {"kind": "slice", "title": "addition", "goal": "calc/add.py registers add(a, b)",
+         "files": ["calc/add.py"], "difficulty": "easy", "blocked_by": []},
+        {"kind": "slice", "title": "subtraction", "goal": "calc/sub.py registers sub(a, b)",
+         "files": ["calc/sub.py"], "difficulty": "easy", "blocked_by": []},
+        {"kind": "integration", "title": "cli",
+         "goal": "cli.py runs any registered operation: `python cli.py add 2 3` prints 5",
+         "files": ["cli.py"], "difficulty": "medium", "blocked_by": []},
     ])

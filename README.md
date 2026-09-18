@@ -483,6 +483,21 @@ planning record (excluded from the build loop); its children flow through the fl
 the conflict-aware dispatcher parallelizes the independent ones and serializes the
 dependents via `blocked_by`.
 
+Plans use the **fewest tickets**, because every handoff between agents loses context.
+The shape is enforced, not just suggested:
+- **Foundation first.** One `foundation` ticket settles what the others share: language
+  and module style, shared types and ids, file layout, the entry point's extension point,
+  and test setup. For a new folder it also scaffolds the project.
+- **Slices next.** `slice` tickets each deliver one behavior end to end — logic, screen or
+  API, wiring and tests — never a single layer.
+- **Integration last.** With two or more slices, a final `integration` ticket depends on
+  all of them and owns the complete user journey.
+
+The harness orders the tickets, makes every slice wait for the foundation and the
+integration ticket wait for every slice, and stores each ticket's `kind`. A plan that
+breaks the shape (say, a layered plan with no foundation) gets one corrected attempt
+before planning fails. Each builder is told its ticket's place in the epic.
+
 Use **+ New → Plan an epic** in the UI, or `POST /api/epic {goal, repo?, stack?, git_init?,
 max_tickets?, answers?}`. The decomposition is one LLM call (`runners.run_planner` —
 Claude CLI for `claude-*`, else any OpenAI-compatible endpoint via

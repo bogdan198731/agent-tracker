@@ -33,15 +33,17 @@ class BuildTickets(unittest.TestCase):
 
     def test_ids_are_stable_and_parented(self):
         t = self._plan()
-        self.assertEqual([x["id"] for x in t], ["EPIC-1-1", "EPIC-1-2", "EPIC-1-3"])
+        self.assertEqual([x["id"] for x in t], ["EPIC-1-1", "EPIC-1-2", "EPIC-1-3", "EPIC-1-4"])
         self.assertTrue(all(x["parent_id"] == "EPIC-1" for x in t))
+        self.assertEqual([x["spec"]["kind"] for x in t],
+                         ["foundation", "slice", "slice", "integration"])
 
     def test_dependencies_resolve_titles_to_ids(self):
-        t = self._plan()
-        add, sub, cli = t
-        self.assertEqual(add["blocked_by"], [])         # independent modules
-        self.assertEqual(sub["blocked_by"], [])
-        self.assertEqual(cli["blocked_by"], ["EPIC-1-1", "EPIC-1-2"])  # cli waits on both
+        core, add, sub, cli = self._plan()
+        self.assertEqual(core["blocked_by"], [])        # settles the shared contract first
+        self.assertEqual(add["blocked_by"], ["EPIC-1-1"])   # slices run in parallel on it
+        self.assertEqual(sub["blocked_by"], ["EPIC-1-1"])
+        self.assertEqual(cli["blocked_by"], ["EPIC-1-1", "EPIC-1-2", "EPIC-1-3"])
 
     def test_footprints_are_disjoint(self):
         foots = [set(x["spec"]["files"]) for x in self._plan()]
@@ -73,6 +75,85 @@ class BuildTickets(unittest.TestCase):
     def test_self_and_dangling_dependencies_are_dropped(self):
         proposed = [{"title": "x", "goal": "g", "blocked_by": ["x", "ghost"]}]
         self.assertEqual(planner.build_tickets("E-9", proposed)[0]["blocked_by"], [])
+
+
+class PlanShape(unittest.TestCase):
+    """Foundation first, end-to-end slices, integration last — enforced, not suggested.
+    EPIC-2's ten layered tickets each passed while the game they formed never worked."""
+
+    def slice_(self, title, **extra):
+        return {"kind": "slice", "title": title, "goal": f"{title} works end to end", **extra}
+
+    def test_the_harness_orders_and_wires_the_plan(self):
+        proposed = [
+            {"kind": "integration", "title": "journey", "goal": "walk, battle, save and reload"},
+            self.slice_("battle", blocked_by=["capture"]),
+            {"kind": "foundation", "title": "contracts", "goal": "shared Daemon ids and scene registry",
+             "blocked_by": ["battle"]},
+            self.slice_("capture"),
+        ]
+        tickets = planner.build_tickets("E-1", proposed)
+        self.assertEqual([t["title"] for t in tickets], ["contracts", "battle", "capture", "journey"])
+        by_title = {t["title"]: t for t in tickets}
+        self.assertEqual(by_title["contracts"]["blocked_by"], [])
+        self.assertEqual(by_title["battle"]["blocked_by"], ["E-1-1", "E-1-3"])   # real slice dependency kept
+        self.assertEqual(by_title["capture"]["blocked_by"], ["E-1-1"])
+        self.assertEqual(by_title["journey"]["blocked_by"], ["E-1-1", "E-1-2", "E-1-3"])
+
+    def test_several_slices_need_a_foundation_and_an_integration(self):
+        for missing in ("foundation", "integration"):
+            proposed = [self.slice_("battle"), self.slice_("capture"),
+                        {"kind": "foundation", "title": "contracts", "goal": "ids"},
+                        {"kind": "integration", "title": "journey", "goal": "all of it"}]
+            proposed = [p for p in proposed if p["kind"] != missing]
+            with self.assertRaisesRegex(ValueError, "foundation ticket first and an integration ticket last"):
+                planner.build_tickets("E-1", proposed)
+
+    def test_small_plans_stay_small(self):
+        self.assertEqual(len(planner.build_tickets("E-1", [self.slice_("typo fix")])), 1)
+        pair = planner.build_tickets("E-1", [{"kind": "foundation", "title": "core", "goal": "ids"},
+                                             self.slice_("feature")])
+        self.assertEqual(pair[1]["blocked_by"], ["E-1-1"])
+
+    def test_malformed_shapes_are_rejected(self):
+        two_foundations = [{"kind": "foundation", "title": "a", "goal": "g"},
+                           {"kind": "foundation", "title": "b", "goal": "g"}]
+        with self.assertRaisesRegex(ValueError, "at most one foundation"):
+            planner.build_tickets("E-1", two_foundations)
+        with self.assertRaisesRegex(ValueError, "needs slices"):
+            planner.build_tickets("E-1", [{"kind": "integration", "title": "a", "goal": "g"}])
+
+    def test_a_rejected_plan_gets_one_corrected_attempt(self):
+        layered = json.dumps([self.slice_("battle logic"), self.slice_("battle screen")])
+        prompts = []
+
+        def propose(prompt):
+            prompts.append(prompt)
+            return layered if len(prompts) == 1 else planner.sim_propose(prompt)
+
+        tickets = planner.plan("E-2", "build a calculator", propose)
+        self.assertEqual(len(tickets), 4)
+        self.assertIn("Your previous plan was rejected", prompts[1])
+        self.assertIn("2 slices needs a foundation", prompts[1])
+        with self.assertRaisesRegex(ValueError, "rejected twice"):
+            planner.plan("E-3", "build a calculator", lambda _: layered)
+
+    def test_each_builder_is_told_its_place_in_the_epic(self):
+        from unittest import mock
+        from orchestrator import agents_live
+        core, add, _, cli = planner.build_tickets("E-4", planner.parse_plan(planner.sim_propose("")))
+        with mock.patch("orchestrator.context.for_prompt", return_value=""):
+            prompts = [agents_live.builder_prompt({**t, "acceptance": [], "execution": {}})
+                       for t in (core, add, cli)]
+        self.assertIn("foundation ticket", prompts[0])
+        self.assertIn("do not change shared contracts", prompts[1])
+        self.assertIn("complete user journey", prompts[2])
+
+    def test_the_prompt_asks_for_the_shape(self):
+        prompt = planner.decomposition_prompt("build a game")
+        for phrase in ("FEWEST tickets", '"foundation" ticket', "END TO END", "Never split by layer",
+                       '"integration" ticket', '"kind"'):
+            self.assertIn(phrase, prompt)
 
 
 class Interview(unittest.TestCase):
@@ -252,8 +333,8 @@ class PlanEndToEnd(unittest.TestCase):
         out = planner.plan("EPIC-2", "build a calculator", spy, repo=None, max_tickets=4)
         self.assertIn("Decompose the epic", seen["prompt"])
         self.assertIn("at most 4", seen["prompt"])
-        self.assertEqual(len(out), 3)
-        self.assertEqual(out[-1]["blocked_by"], ["EPIC-2-1", "EPIC-2-2"])
+        self.assertEqual(len(out), 4)
+        self.assertEqual(out[-1]["blocked_by"], ["EPIC-2-1", "EPIC-2-2", "EPIC-2-3"])
 
     def test_sim_propose_is_valid_json(self):
         self.assertIsInstance(json.loads(planner.sim_propose("")), list)
@@ -270,11 +351,12 @@ class PlanEndToEnd(unittest.TestCase):
             tickets = planner.build_tickets("NEW-1", proposed, td, profile)
             self.assertEqual(tickets[1]["blocked_by"], ["NEW-1-1"])
             self.assertEqual(tickets[0]["acceptance"][0]["when_present"], "package.json")
+            self.assertEqual(tickets[0]["spec"]["kind"], "foundation")   # the scaffold settles contracts
 
     def test_new_project_without_scaffold_ticket_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             profile = planner.projects.detect(td, "astro")
-            with self.assertRaisesRegex(ValueError, "scaffold ticket"):
+            with self.assertRaisesRegex(ValueError, "foundation ticket that scaffolds it"):
                 planner.build_tickets("NEW-2", [
                     {"title": "hero", "goal": "create hero",
                      "files": ["src/components/Hero.astro"], "blocked_by": []},

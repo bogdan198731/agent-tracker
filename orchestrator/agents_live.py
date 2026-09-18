@@ -321,6 +321,21 @@ def _cli_failure(data: dict, returncode: int, stderr: str, allowed_tools: str) -
     return kind(f"claude failed (exit {returncode}): {detail[:700]}")
 
 
+# Where a planned ticket sits in its epic (orchestrator/planner.py enforces the shape).
+PLAN_PLACES = {
+    "foundation": ("This is the epic's foundation ticket. Every other ticket builds on the "
+                   "contracts its goal names (types, ids, file layout, the extension point "
+                   "slices register into, test setup), so implement them exactly as named and "
+                   "keep them small and stable. Do not build the features of later tickets."),
+    "slice": ("This is one slice of the epic, built on the foundation ticket's contracts. "
+              "Deliver its behavior end to end, register it through the existing extension "
+              "point, and do not change shared contracts: other slices depend on them."),
+    "integration": ("This is the epic's integration ticket. Every slice is merged. Make the "
+                    "complete user journey in the goal work end to end, fixing any gap "
+                    "between slices; the gate checks the journey, not just the parts."),
+}
+
+
 def builder_prompt(ticket: dict, worktree: str | None = None) -> str:
     """The ticket, rendered as the builder's whole world (provider-agnostic).
 
@@ -331,9 +346,11 @@ def builder_prompt(ticket: dict, worktree: str | None = None) -> str:
     from . import agent_profiles, context, sandbox, test_author, workers  # render_prompt: the ticket IS the prompt
 
     role = agent_profiles.specialty_instructions((ticket.get("execution") or {}).get("specialty"))
+    place = PLAN_PLACES.get((ticket.get("spec") or {}).get("kind"))
     here = f" ({worktree})" if worktree else ""
     prompt = workers.render_prompt(ticket) + (
         "\n\n## Your role on this fleet\n" + role if role else "") + (
+        "\n\n## This ticket's place in the epic\n" + place if place else "") + (
         "\n\n## Harness rules\n"
         f"- Your working directory IS this ticket's sandbox worktree{here}; work only here.\n"
         "- It already holds the project's files and installed dependencies. Repository "
