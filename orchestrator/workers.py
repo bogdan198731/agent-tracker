@@ -6,19 +6,26 @@ live with their data — the orchestrator stays generic.
 
 from __future__ import annotations
 
-MODEL_BY_RISK = {  # section 8.2 of the design doc: route cheap, escalate on risk
-    "low": "claude-haiku-4-5-20251001",
-    "medium": "claude-sonnet-5",
-    "high": "claude-opus-4-8",
-}
+# Default builder models, cheapest first. Section 8.2 of the design doc routes cheap
+# and escalates: a ticket gets the stronger of what its difficulty and its risk call
+# for. Risk alone left every planned "hard" slice on the cheapest model, because
+# planned tickets are low risk.
+MODEL_TIERS = ("claude-haiku-4-5-20251001", "claude-sonnet-5", "claude-opus-5")
+MODEL_BY_DIFFICULTY = {"easy": MODEL_TIERS[0], "medium": MODEL_TIERS[1], "hard": MODEL_TIERS[2]}
+MODEL_BY_RISK = {"low": MODEL_TIERS[0], "medium": MODEL_TIERS[1], "high": MODEL_TIERS[2]}
+
+
+def builder_model(ticket: dict) -> str:
+    difficulty = MODEL_BY_DIFFICULTY.get((ticket.get("spec") or {}).get("difficulty"), MODEL_TIERS[1])
+    risk = MODEL_BY_RISK.get((ticket.get("risk") or {}).get("level"), MODEL_TIERS[0])
+    return max(difficulty, risk, key=MODEL_TIERS.index)
 
 
 def choose_builder(ticket: dict) -> dict:
     """Dispatcher's routing decision — becomes the execution zone payload."""
-    risk = ticket["risk"].get("level", "low")
     return {
         "assignee": "builder-1",
-        "model": MODEL_BY_RISK.get(risk, "claude-sonnet-5"),
+        "model": builder_model(ticket),
         "branch": f"tickets/{ticket['id'].lower()}",
         "sandbox": f"worktree://{ticket['id'].lower()}",
     }

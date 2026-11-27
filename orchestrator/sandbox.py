@@ -17,6 +17,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from . import services as service_manager
 from .commands import command_env, resolve_argv, run_bounded
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -201,8 +202,21 @@ def run_setup(ticket: dict, cwd: Path | None = None) -> tuple[bool, list[str]]:
     return result
 
 
+def run_preflight(ticket: dict, cwd: Path | None = None) -> tuple[bool, list[str]]:
+    """Run operator-authored environment gates before spending model budget.
+
+    Preflight commands are deliberately separate from setup and verification:
+    they must not install or edit anything, and a failure means the environment
+    owner—not another worker turn—must act.
+    """
+    return _run_stage(ticket, "preflight", cwd)
+
+
 def run_acceptance(ticket: dict, cwd: Path | None = None) -> tuple[bool, list[str]]:
     """Run every deterministic verification gate in the requested work directory."""
+    preflight_green, preflight_failures = run_preflight(ticket, cwd)
+    if not preflight_green:
+        return False, preflight_failures
     setup_green, setup_failures = run_setup(ticket, cwd)
     if not setup_green:
         return False, setup_failures
@@ -216,6 +230,15 @@ def diff(ticket_id: str, repo: Path = TOYREPO) -> str:
 
 class MergeConflict(RuntimeError):
     """The ticket's branch conflicts with main (a sibling merged first)."""
+
+
+class PreflightFailed(RuntimeError):
+    """The declared external environment is unavailable before agent dispatch."""
+
+    def __init__(self, failures: list[str], code: str = "environment_preflight"):
+        self.failures = list(failures)
+        self.code = code
+        super().__init__("environment preflight failed:\n" + "\n\n".join(self.failures))
 
 
 def _merge_checked(ticket_id: str, title: str, repo: Path, ticket: dict) -> dict:
@@ -355,6 +378,15 @@ def _snapshot_file(ticket_id: str) -> Path:
 def prepare(ticket: dict) -> Path:
     """Set up the build: a fresh worktree (git) or the folder itself + a snapshot (plain)."""
     repo = repo_for(ticket)
+    # Service commands run from the original project root, never from a ticket
+    # worktree. This preserves one Compose project/process identity for every
+    # dependent ticket and prevents parallel worktrees from starting duplicates.
+    try:
+        service_manager.admit(repo)
+    except service_manager.ServiceFailure as exc:
+        raise PreflightFailed([str(exc)], code=exc.code) from exc
+    except ValueError as exc:
+        raise PreflightFailed([str(exc)], code="configuration_schema") from exc
     resumed_with_conflicts = False
     if is_git_repo(repo):
         if (ticket.get("execution") or {}).get("resume_sandbox") and resumable(ticket):
@@ -373,6 +405,9 @@ def prepare(ticket: dict) -> Path:
     # ever giving the agent a turn. Verification still owns setup after the repair.
     if resumed_with_conflicts:
         return folder
+    preflight_green, preflight_failures = run_preflight(ticket, folder)
+    if not preflight_green:
+        raise PreflightFailed(preflight_failures)
     green, failures = run_setup(ticket, folder)
     if not green:
         raise RuntimeError("project setup failed:\n" + "\n\n".join(failures))

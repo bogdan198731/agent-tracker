@@ -104,6 +104,21 @@ test('a stuck ticket explains itself, then asks for the decision, then shows the
   assert.match(body, /class="mstate" style="color:var\(--orange\)/);
 });
 
+test('an open retry circuit is explicit instead of looking like active recovery', () => {
+  const p = page();
+  const detail = escalatedDetail();
+  detail.ticket.execution = {
+    repeat_blocker: true,
+    recovery_issue: 'The same PostgreSQL preflight failed after a worker retry',
+  };
+  detail.events[0].payload.note = 'the same blocker repeated; human or environment action required';
+  p.ctx.renderDetail(detail, false);
+  const body = p.html('#modal-body');
+  assert.match(body, /Automatic retries stopped/);
+  assert.match(body, /same blocker repeated/);
+  assert.doesNotMatch(body, /Recovery in progress/);
+});
+
 test('a held draft and a waiting ready ticket say why', () => {
   const p = page();
   const base = escalatedDetail();

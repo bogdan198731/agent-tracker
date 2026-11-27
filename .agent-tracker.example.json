@@ -1,5 +1,30 @@
 {
+  "config_version": 1,
   "stack": "custom",
+  "services": [
+    {
+      "id": "database",
+      "mode": "oneshot",
+      "start": ["docker", "compose", "up", "-d"],
+      "check": {"tcp": {"host": "127.0.0.1", "port": 5432}},
+      "auto_start": true,
+      "required": true,
+      "startup_timeout": 120,
+      "check_timeout": 3
+    },
+    {
+      "id": "backend",
+      "mode": "process",
+      "start": ["node", "scripts/backend.cjs", "run"],
+      "check": {"http": "http://127.0.0.1:18080/health"},
+      "auto_start": true,
+      "required": true,
+      "startup_timeout": 60
+    }
+  ],
+  "preflight": [
+    ["your-environment-check", "--ready"]
+  ],
   "setup": [
     ["your-package-manager", "install"]
   ],

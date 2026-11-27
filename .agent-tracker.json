@@ -1,0 +1,25 @@
+{
+  "config_version": 1,
+  "stack": "python",
+  "services": [
+    {
+      "id": "database",
+      "mode": "oneshot",
+      "start": ["docker", "compose", "up", "-d"],
+      "check": {"tcp": {"host": "127.0.0.1", "port": 5433}},
+      "auto_start": true,
+      "required": true,
+      "startup_timeout": 150,
+      "check_timeout": 3
+    }
+  ],
+  "setup": [],
+  "checks": [
+    ["python", "-m", "unittest", "discover", "-q"]
+  ],
+  "shared_files": [
+    "orchestrator/orchestrator.py",
+    "ui/server.py",
+    "schema.sql"
+  ]
+}

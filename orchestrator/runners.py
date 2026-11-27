@@ -27,7 +27,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import agents_live, cancellation
+from . import agents_live, cancellation, planner
 from .commands import command_env, resolve_argv, run_bounded
 
 OPENAI_BASE = os.environ.get("AGENT_TRACKER_OPENAI_BASE", "https://api.openai.com/v1")
@@ -279,6 +279,27 @@ def run_builder(ticket: dict, worktree: str) -> dict:
     return _capacity_failover(ticket, "builder", primary, invoke)
 
 
+# The structured-output contract for a decomposition. Claude's CLI enforces it, and
+# additionalProperties=False drops any field left out here, so it must list every
+# field the planner prompt asks for: a missing "kind" once made every ticket a slice
+# and every multi-slice plan fail the enforced shape, retry included.
+PLAN_SCHEMA = {
+    "type": "object", "properties": {"tickets": {
+        "type": "array", "minItems": 1, "maxItems": 20,
+        "items": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": list(planner.KINDS)},
+            "title": {"type": "string"}, "goal": {"type": "string"},
+            "files": {"type": "array", "items": {"type": "string"}},
+            "shared_files": {"type": "array", "items": {"type": "string"}},
+            "difficulty": {"type": "string", "enum": sorted(planner.DIFFICULTIES)},
+            "blocked_by": {"type": "array", "items": {"type": "string"}}},
+            "required": ["kind", "title", "goal", "files", "shared_files",
+                         "difficulty", "blocked_by"],
+            "additionalProperties": False}}},
+    "required": ["tickets"], "additionalProperties": False,
+}
+
+
 def run_planner(prompt: str, routing: dict | None = None, on_failover=None) -> str:
     """Single LLM call that decomposes an epic (no tools). Claude CLI, Codex CLI,
     or OpenAI-compatible. Capacity failures use the same cross-provider routes
@@ -326,20 +347,7 @@ def run_planner(prompt: str, routing: dict | None = None, on_failover=None) -> s
             "required": ["stack", "reason"], "additionalProperties": False,
         }
     else:
-        schema = {
-            "type": "object", "properties": {"tickets": {
-                "type": "array", "minItems": 1, "maxItems": 20,
-                "items": {"type": "object", "properties": {
-                    "title": {"type": "string"}, "goal": {"type": "string"},
-                    "files": {"type": "array", "items": {"type": "string"}},
-                    "shared_files": {"type": "array", "items": {"type": "string"}},
-                    "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"]},
-                    "blocked_by": {"type": "array", "items": {"type": "string"}}},
-                    "required": ["title", "goal", "files", "shared_files",
-                                 "difficulty", "blocked_by"],
-                    "additionalProperties": False}}},
-            "required": ["tickets"], "additionalProperties": False,
-        }
+        schema = PLAN_SCHEMA
 
     def invoke(route):
         from . import sandbox

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
+from . import services as service_manager
 from . import smoke
 
 
@@ -27,6 +28,10 @@ _BOOTSTRAP_FILES = {
     "node": ("package.json",), "python": ("pyproject.toml", "requirements.txt"),
     "maven": ("pom.xml",), "gradle": ("build.gradle", "build.gradle.kts"),
     "rust": ("Cargo.toml",), "go": ("go.mod",),
+}
+_CONFIG_KEYS = {
+    "config_version", "stack", "preflight", "setup", "checks", "shared_files",
+    "smoke", "services",
 }
 
 
@@ -75,19 +80,30 @@ class ProjectProfile:
     # The run-the-app gate (orchestrator/smoke.py), after every check: a green test
     # suite written by the builder does not prove the app starts.
     smoke: dict | None = None
+    # Operator-owned infrastructure checks that must pass before any model is
+    # dispatched. Examples: a disposable database is reachable, a local service
+    # account can create its schema, or the managed preview proxy is available.
+    preflight: tuple[dict, ...] = ()
+    # Human-authored host/runtime contracts. They are not worker acceptance
+    # commands: the deterministic service supervisor owns them before dispatch.
+    services: tuple[service_manager.ServiceSpec, ...] = ()
 
     def acceptance(self) -> list[dict]:
-        return [*[dict(item) for item in self.setup],
+        return [*[dict(item) for item in self.preflight],
+                *[dict(item) for item in self.setup],
                 *[dict(item) for item in self.checks],
                 *([dict(self.smoke)] if self.smoke else []),
                 {"kind": "review", "approver": "agent:reviewer"}]
 
     def facts(self) -> str:
+        preflight = ", ".join(item["run"] for item in self.preflight) or "none"
+        services = ", ".join(item.id for item in self.services) or "none"
         checks = ", ".join(item["run"] for item in self.checks) or "none configured"
         setup = ", ".join(item["run"] for item in self.setup) or "none"
         shared = ", ".join(self.shared_files) or "none detected"
         run_check = f"\nRun check: {self.smoke['run']}" if self.smoke else ""
-        return (f"Stack: {self.stack}\nSetup: {setup}\nRequired checks: {checks}{run_check}\n"
+        return (f"Stack: {self.stack}\nServices: {services}\nPreflight: {preflight}\nSetup: {setup}\n"
+                f"Required checks: {checks}{run_check}\n"
                 f"Shared integration files: {shared}")
 
     @property
@@ -230,15 +246,28 @@ def _configured_profile(root: Path) -> ProjectProfile:
         cfg = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{path} must contain one JSON object")
+    version = cfg.get("config_version", 1)
+    if version != 1:
+        raise ValueError(f"{path}: unsupported config_version {version!r}; supported: 1")
+    unknown = sorted(set(cfg) - _CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"{path}: unrecognized key(s): {', '.join(unknown)}; supported keys: "
+                         + ", ".join(sorted(_CONFIG_KEYS)))
     stack = str(cfg.get("stack") or "custom").strip().lower()
+    preflight = tuple(_configured_command(x, stage="preflight")
+                      for x in (cfg.get("preflight") or []))
     setup = tuple(_configured_command(x, stage="setup") for x in (cfg.get("setup") or []))
     checks = tuple(_configured_command(x, stage="verify") for x in (cfg.get("checks") or []))
     if not checks:
         raise ValueError(f"{path} must define at least one check")
     shared = tuple(str(x) for x in (cfg.get("shared_files") or []))
+    service_specs = service_manager.parse(cfg.get("services"))
     validate_files(shared, stack)
     return ProjectProfile(stack, root, setup, checks, shared, (CONFIG_NAME,), True,
-                          smoke=_configured_smoke(cfg.get("smoke"), stack))
+                          smoke=_configured_smoke(cfg.get("smoke"), stack),
+                          preflight=preflight, services=service_specs)
 
 
 def _configured_smoke(value, stack: str) -> dict | None:

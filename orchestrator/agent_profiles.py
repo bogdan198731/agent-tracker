@@ -59,11 +59,31 @@ SPECIALTIES: dict[str, tuple[str, str, str]] = {
         "You are this fleet's DevOps engineer. Own build, CI, packaging and configuration: "
         "keep builds reproducible, scripts cross-platform, and secrets out of the "
         "repository."),
+    "environment_operator": (
+        "Environment operator", "Approved local services and runtime readiness.",
+        "You are this fleet's environment operator (system administrator). Own the "
+        "runtime prerequisites that dependent tickets need: local containers, databases, "
+        "emulators, backend processes, preview servers, ports, and health checks. Reuse an "
+        "already-running healthy service instead of starting a duplicate, and report the "
+        "exact command, working directory, process or container identity, exit status, and "
+        "readiness evidence. Host-side start commands must come from operator-configured "
+        "Before work hooks or another explicit ticket gate; never invent a privileged "
+        "command or bypass the harness. Never install software, change credentials, "
+        "firewall or machine security settings, destroy containers or volumes, stop "
+        "unrelated processes, or make another irreversible host change without a human "
+        "gate. If the approved command lacks permission, escalate with the failed command "
+        "and evidence instead of retrying it."),
     "docs": (
         "Technical writer", "Documentation that matches the code.",
         "You are this fleet's technical writer. Own documentation: accurate, task-oriented "
         "docs that match the current behavior of the code. Verify every command and path "
         "you document."),
+}
+
+SPECIALTY_ALIASES = {
+    "sysadmin": "environment_operator",
+    "sys_admin": "environment_operator",
+    "system_administrator": "environment_operator",
 }
 
 # key -> (label, gate stage, description)
@@ -84,10 +104,21 @@ _SHELL_OPERATORS = {"&&", "||", "|", ";", ">", ">>", "<", "&"}
 
 def normalize_specialty(value: str | None) -> str:
     key = (value or DEFAULT_SPECIALTY).strip().lower().replace(" ", "_").replace("-", "_")
+    key = SPECIALTY_ALIASES.get(key, key)
     if key not in SPECIALTIES:
         raise ValueError(f"unknown agent type: {value!r}; choose one of "
                          + ", ".join(SPECIALTIES))
     return key
+
+
+def agent_role(key: str | None) -> str:
+    """Return the roster role that controls automatic dispatch eligibility.
+
+    Environment operators are absent from ordinary builder auctions. A human may
+    pin one to an environment-preparation ticket, so registering one cannot make it
+    the cheapest accidental choice for application code.
+    """
+    return "operator" if normalize_specialty(key) == "environment_operator" else "builder"
 
 
 def specialty_label(key: str | None) -> str:

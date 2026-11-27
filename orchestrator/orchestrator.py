@@ -29,8 +29,8 @@ try:
 except ImportError:  # pragma: no cover
     raise SystemExit('the DB-backed orchestrator needs: pip install "psycopg[binary]"')
 
-from . import (agent_profiles, backends, cancellation, context, dispatcher, marketplace,
-               pool, postmortem, rails, runners, sandbox, test_author)
+from . import (agent_profiles, backends, blockers, cancellation, context, dispatcher,
+               marketplace, pool, postmortem, rails, runners, sandbox, test_author)
 
 DSN = os.environ.get("AGENT_TRACKER_DSN", "postgresql://agent:agent@localhost:5433/tracker")
 LIVE = os.environ.get("AGENT_TRACKER_LIVE") == "1"
@@ -565,6 +565,28 @@ def advance(cur, t: dict) -> int:
         if not write_tests or POOL.status((tid, attempt, "tests")) == "absent":
             try:
                 BACKEND.prepare_sandbox(gate_copy(t))  # worktree (live) / no-op (sim)
+            except sandbox.PreflightFailed as e:
+                # This is an operator-owned environment gate, not a repository
+                # defect. A recovery worker has the same environment and would only
+                # spend tokens to rediscover the identical failure.
+                detail = str(e)
+                evidence = blockers.evidence("preflight", detail)
+                cur.execute(
+                    """insert into events (ticket_id, kind, payload, actor)
+                       values (%s, 'ticket.preflight_failed', %s::jsonb,
+                               'system:preflight')""",
+                    (tid, json.dumps({"fingerprint": evidence["last_blocker_fingerprint"],
+                                      "code": getattr(e, "code", "environment_preflight"),
+                                      "failures": e.failures})),
+                )
+                transition(cur, tid, "sandbox_failed", "system:preflight",
+                           {"execution": {**evidence, "recovery_issue": detail,
+                                           "failure_code": getattr(
+                                               e, "code", "environment_preflight"),
+                                           "nonrecoverable_blocker": True,
+                                           "resume_sandbox": True},
+                            "note": "environment preflight failed before agent dispatch"})
+                return 1
             except Exception as e:  # a doomed prepare must escalate, not wedge the queue
                 transition(cur, tid, "sandbox_failed", "system:orchestrator",
                            {"note": f"sandbox prepare failed: {e}"})
@@ -590,6 +612,8 @@ def advance(cur, t: dict) -> int:
                                   "resume_sandbox": False, "recovery_cycles": 0,
                                   "infra_retries": 0, "human_stopped": False,
                                   "recovery_issue": None, "recovery_notes": None,
+                                  "last_rejection": None, "repeat_rejection": False,
+                                  **blockers.cleared(),
                                   **tests_update}})
 
     elif state == "in_progress":
@@ -697,23 +721,59 @@ def advance(cur, t: dict) -> int:
             return 1
         green, failures = result
         if green:
-            transition(cur, tid, "checks_passed", "ci:local-runner")
+            transition(cur, tid, "checks_passed", "ci:local-runner",
+                       {"execution": blockers.cleared()})
         elif attempt < max_attempts:
-            payload = {"attempt": attempt + 1}
-            if BACKEND.live:
-                payload["feedback"] = _with_feedback(
-                    execution, "CI checks failed:\n" + "\n".join(failures))
-            transition(cur, tid, "checks_failed_retry", "ci:local-runner",
-                       {"execution": payload})
+            failure_text = "\n\n".join(failures)[-5000:]
+            repeated = blockers.repeated(execution, "ci", failure_text)
+            evidence = blockers.evidence("ci", failure_text,
+                                         repeated_blocker=repeated)
+            if repeated:
+                transition(cur, tid, "checks_failed_exhausted", "ci:local-runner",
+                           {"execution": {
+                               **evidence,
+                               "recovery_issue":
+                                   "The same deterministic check failed after a worker "
+                                   "retry. Automatic retries stopped:\n" + failure_text,
+                           },
+                            "note": "unchanged deterministic blocker repeated; human action required"})
+            else:
+                payload = {"attempt": attempt + 1, **evidence}
+                if BACKEND.live:
+                    payload["feedback"] = _with_feedback(
+                        execution, "CI checks failed:\n" + "\n".join(failures))
+                transition(cur, tid, "checks_failed_retry", "ci:local-runner",
+                           {"execution": payload})
         else:
             failure_text = "\n\n".join(failures)[-5000:]
+            repeated = blockers.repeated(execution, "ci", failure_text)
             transition(cur, tid, "checks_failed_exhausted", "ci:local-runner",
-                       {"execution": {"recovery_issue":
+                       {"execution": {**blockers.evidence(
+                                           "ci", failure_text,
+                                           repeated_blocker=repeated),
+                                      "recovery_issue":
                                       "Deterministic checks failed after all builder "
                                       "attempts:\n" + failure_text},
-                        "note": "checks failed after max attempts"})
+                        "note": ("unchanged deterministic blocker repeated; human action required"
+                                 if repeated else "checks failed after max attempts")})
 
     elif state == "in_review":
+        # A builder that changed nothing after a concrete rejection cannot have
+        # resolved that rejection. Re-reading the same worktree with another full
+        # reviewer call only burns budget; preserve the finding and open the human
+        # gate instead.
+        if execution.get("no_change") and execution.get("last_rejection"):
+            previous = execution["last_rejection"]
+            transition(cur, tid, "review_flagged", "agent:reviewer-1",
+                       {"execution": {
+                           "recovery_issue":
+                               "The worker produced no repository change after this review "
+                               "finding:\n" + previous[-5000:],
+                           "repeat_rejection": True,
+                           "last_rejection": previous[-5000:],
+                       },
+                        "note": "no-change retry cannot resolve the prior finding; human action required"})
+            return 1
         phase, rev = _pump(t, "review", BACKEND.review,
                            prepare=lambda jt: prepare_job(cur, jt))
         if phase == "running":
@@ -738,6 +798,7 @@ def advance(cur, t: dict) -> int:
                 return 1
         verdict, notes = rev["verdict"], rev["notes"]
         rounds = execution.get("review_rounds", 0) + 1
+        repeat = False
         if verdict == "approve":
             if t["risk"].get("irreversible", False):
                 cur.execute("select 1 from events where ticket_id = %s and kind = 'human.signoff'",
@@ -747,17 +808,34 @@ def advance(cur, t: dict) -> int:
                     return 0
             transition(cur, tid, "review_approved", "agent:reviewer-1",
                        {"execution": {"review_rounds": rounds}})
-        elif attempt < max_attempts:
-            payload = {"attempt": attempt + 1, "review_rounds": rounds}
+        else:
+            from . import agents_live
+            repeat = agents_live.same_finding(execution.get("last_rejection"), notes)
+        if verdict != "approve" and repeat:
+            transition(cur, tid, "review_flagged", "agent:reviewer-1",
+                       {"execution": {"recovery_issue":
+                                      "Reviewer repeated the same finding after a worker "
+                                      "retry:\n" + notes[-5000:],
+                                      "last_rejection": notes[-5000:],
+                                      "repeat_rejection": True,
+                                      "review_rounds": rounds},
+                        "note": "the reviewer repeated its finding; a human must decide"})
+        elif verdict != "approve" and attempt < max_attempts:
+            payload = {"attempt": attempt + 1, "review_rounds": rounds,
+                       "last_rejection": notes[-5000:], "repeat_rejection": False}
             if BACKEND.live:
                 payload["feedback"] = _with_feedback(
                     execution, "Reviewer requested changes:\n" + notes[-1500:])
             transition(cur, tid, "changes_requested", "agent:reviewer-1",
                        {"execution": payload})
-        else:
+        elif verdict != "approve":
+            # The final distinct finding still gets the bounded recovery lane.
             transition(cur, tid, "review_flagged", "agent:reviewer-1",
                        {"execution": {"recovery_issue":
-                                      "Reviewer rejected the final attempt:\n" + notes[-5000:]},
+                                      "Reviewer rejected the final attempt:\n" + notes[-5000:],
+                                      "last_rejection": notes[-5000:],
+                                      "repeat_rejection": False,
+                                      "review_rounds": rounds},
                         "note": "review unresolved after max attempts; recovery requested"})
 
     elif state == "approved":
@@ -852,8 +930,20 @@ def advance(cur, t: dict) -> int:
     elif state == "blocked":
         issue = execution.get("recovery_issue")
         cycles = int(execution.get("recovery_cycles") or 0)
-        if not issue or cycles >= MAX_RECOVERY_CYCLES:
-            reason = ("recovery cycle limit reached" if issue else
+        if (not issue or cycles >= MAX_RECOVERY_CYCLES
+                or execution.get("repeat_rejection")
+                or execution.get("repeat_blocker")
+                or execution.get("nonrecoverable_blocker")):
+            reason = ("the same blocker repeated after an automatic retry; another worker pass "
+                      "would not help, so this needs human or environment action"
+                      if issue and execution.get("repeat_blocker") else
+                      "the environment preflight failed before agent dispatch; fix the declared "
+                      "precondition and re-queue"
+                      if issue and execution.get("nonrecoverable_blocker") else
+                      "the reviewer repeated the same finding after a worker pass, so another "
+                      "pass would not help; this needs a human decision"
+                      if issue and execution.get("repeat_rejection") else
+                      "recovery cycle limit reached" if issue else
                       "failure is not safely recoverable automatically")
             transition(cur, tid, "triage_escalated", "agent:triage-1", {"note": reason})
             if BACKEND.live:

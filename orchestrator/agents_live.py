@@ -360,6 +360,13 @@ def builder_prompt(ticket: dict, worktree: str | None = None) -> str:
         "stop to ask what to do or which option to take — decide within the ticket's goal, "
         "constraints and decisions, and do the work. Finishing with no changes means you "
         "verified the goal is already met, and an independent reviewer checks that claim.\n"
+        "- There is no internet access: nothing can be downloaded or installed beyond what "
+        "the harness set up. If the goal needs an external asset or service, build a clearly "
+        "named placeholder and say so in your final message.\n"
+        "- Keep context focused: inspect the ticket footprint and directly related source/tests. "
+        "Do not recursively read .git, node_modules, target, dist, build, coverage, runs, "
+        "transcripts, caches, or generated artifacts. Summarize command failures instead of "
+        "re-reading complete logs.\n"
         "- Make the acceptance checks pass. Do not commit — the harness commits.\n"
         "- Run an exact acceptance command when your tools permit it; do not ask the "
         "operator for permission. If a command is denied, do not repeatedly retry or seek "
@@ -520,6 +527,31 @@ def parse_verdict(text: str, explicit_approval: bool = False) -> str:
         text,
     )
     return "changes" if evidence else "approve"
+
+
+_EVIDENCE_PATH = re.compile(r"(?im)^EVIDENCE:\s+(.+?):\d+")
+_FINDING_HEADING = re.compile(r"(?m)^#{2,}\s*(.+?)\s*$")
+
+
+def same_finding(previous: str | None, current: str | None) -> bool:
+    """Whether a new rejection repeats one a recovery pass was meant to fix.
+
+    Compared by the files the EVIDENCE lines cite (the wording changes between
+    reviews, the evidence does not), else by the finding headings. A repeat means
+    the recovery pass did not move the reviewer, so a human must decide: EPIC-1-2
+    paid for six recovery passes against one unmeetable requirement."""
+    def paths(text: str) -> set[str]:
+        return {m.strip().replace("\\", "/").lower() for m in _EVIDENCE_PATH.findall(text or "")}
+
+    def headings(text: str) -> set[str]:
+        return {" ".join(m.lower().split()) for m in _FINDING_HEADING.findall(text or "")}
+
+    before, after = paths(previous), paths(current)
+    if before and after:
+        return after <= before
+    if not before and not after:
+        return bool(headings(previous)) and headings(previous) == headings(current)
+    return False
 
 
 def recovery_prompt(ticket: dict, issue: str) -> str:

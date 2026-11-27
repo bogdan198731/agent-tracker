@@ -53,6 +53,50 @@ class ProjectDetection(unittest.TestCase):
             self.assertTrue(profile.configured)
             self.assertEqual(profile.checks[0]["argv"], ["dotnet", "test"])
 
+    def test_explicit_preflight_is_a_gate_before_setup_and_checks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / projects.CONFIG_NAME).write_text(json.dumps({
+                "stack": "custom",
+                "preflight": [["db-ready", "--port", "25432"]],
+                "setup": [["tool", "restore"]],
+                "checks": [["tool", "test"]],
+            }), encoding="utf-8")
+            profile = projects.detect(root)
+            acceptance = profile.acceptance()
+            self.assertEqual(acceptance[0]["stage"], "preflight")
+            self.assertEqual(acceptance[0]["argv"], ["db-ready", "--port", "25432"])
+            self.assertEqual([item["stage"] for item in acceptance[:3]],
+                             ["preflight", "setup", "verify"])
+            self.assertIn("Preflight: db-ready --port 25432", profile.facts())
+
+    def test_explicit_services_are_versioned_project_facts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / projects.CONFIG_NAME).write_text(json.dumps({
+                "config_version": 1,
+                "stack": "custom",
+                "services": [{
+                    "id": "database", "start": ["docker", "compose", "up", "-d"],
+                    "check": {"tcp": {"host": "127.0.0.1", "port": 25432}},
+                    "auto_start": True,
+                }],
+                "checks": [["tool", "test"]],
+            }), encoding="utf-8")
+            profile = projects.detect(root)
+            self.assertEqual(profile.services[0].id, "database")
+            self.assertIn("Services: database", profile.facts())
+
+    def test_config_version_and_unknown_keys_fail_clearly(self):
+        for patch, message in [({"config_version": 2}, "config_version"),
+                               ({"previewOrigins": []}, "unrecognized key")]:
+            with self.subTest(patch=patch), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                config = {"stack": "custom", "checks": [["tool", "test"]], **patch}
+                (root / projects.CONFIG_NAME).write_text(json.dumps(config), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    projects.detect(root)
+
     def test_unknown_project_requires_configuration(self):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaisesRegex(ValueError, projects.CONFIG_NAME):

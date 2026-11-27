@@ -149,6 +149,28 @@ class PlanShape(unittest.TestCase):
         self.assertIn("do not change shared contracts", prompts[1])
         self.assertIn("complete user journey", prompts[2])
 
+    def test_the_structured_output_schema_can_carry_every_field_the_prompt_asks_for(self):
+        # Claude's CLI enforces this schema and drops unlisted fields: without "kind"
+        # every ticket became a slice and every multi-slice plan was rejected twice.
+        from orchestrator import runners
+        item = runners.PLAN_SCHEMA["properties"]["tickets"]["items"]
+        prompt = planner.decomposition_prompt("build a game")
+        for field in item["properties"]:
+            self.assertIn(f'"{field}"', prompt)
+        for field in ("kind", "title", "goal", "files", "shared_files", "difficulty", "blocked_by"):
+            self.assertIn(field, item["properties"])
+            self.assertIn(field, item["required"])
+        self.assertEqual(item["properties"]["kind"]["enum"], list(planner.KINDS))
+        structured = {"tickets": json.loads(planner.sim_propose(""))}   # the envelope Claude returns
+        self.assertEqual(len(planner.build_tickets("E-5", planner.parse_plan(json.dumps(structured)))), 4)
+
+    def test_kinds_are_read_leniently(self):
+        proposed = [{"kind": " Foundation ", "title": "core", "goal": "ids"},
+                    {"kind": "SLICE", "title": "a", "goal": "a"}, {"kind": "slice", "title": "b", "goal": "b"},
+                    {"kind": "Integration", "title": "all", "goal": "journey"}]
+        self.assertEqual([t["spec"]["kind"] for t in planner.build_tickets("E-6", proposed)],
+                         ["foundation", "slice", "slice", "integration"])
+
     def test_the_prompt_asks_for_the_shape(self):
         prompt = planner.decomposition_prompt("build a game")
         for phrase in ("FEWEST tickets", '"foundation" ticket', "END TO END", "Never split by layer",

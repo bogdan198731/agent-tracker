@@ -106,7 +106,24 @@ The folder must be an existing, detectable project (Python, Node, Astro, Angular
 Gradle, Rust, or Go), or contain an explicit `.agent-tracker.json` based on
 `.agent-tracker.example.json`. Its real package scripts/toolchain become the setup and
 acceptance gates; a planning answer that says Angular cannot silently target an Astro
-repo. For a new or empty folder, choose **new project — planner decides stack** or select
+repo. Operator configuration may also declare `preflight` commands for external
+requirements such as a disposable database or local preview proxy. Preflight runs before
+any worker is dispatched and again during final verification. A failure is event-logged
+with a stable fingerprint and escalates directly to the human/environment gate instead of
+paying a recovery agent to rediscover it.
+
+For services the harness is allowed to start, use the versioned `services` section instead
+of teaching a worker ad-hoc shell commands. Each service declares an argv-only `start`, a
+loopback command/TCP/HTTP health check, `oneshot` (for example Docker Compose) or `process`
+mode, and whether it is safe to `auto_start`. The supervisor checks the original project
+root before creating a worktree, reuses healthy services, prevents concurrent duplicate
+starts, bounds startup time, persists managed PID/log evidence under `runs/services/`, and
+kills a managed process tree when startup never becomes healthy. The Environment panel can
+run the same approved commands after a human confirmation. Permission, missing-tool, port,
+timeout, configuration-schema and unavailable-service failures are typed and routed to the
+environment/human gate before model tokens are spent.
+
+For a new or empty folder, choose **new project — planner decides stack** or select
 **new Astro/Angular/Node/etc.** explicitly. In planner-decides mode, the planning agent
 selects a supported stack from the goal and binding interview answers; the harness then
 validates that choice, creates an initial scaffold ticket, and makes feature tickets wait
@@ -159,7 +176,9 @@ the event log (`agent.registered`, `agent.type_changed`, `agent.hook_added`,
 `agent.hook_removed`, `agent.removed`).
 
 - **Types** (`orchestrator/agent_profiles.py`): generalist, UI designer, frontend developer,
-  backend developer, QA engineer, DevOps engineer, technical writer. The type travels with
+  backend developer, QA engineer, DevOps engineer, environment operator, technical writer.
+  Environment operators are pin-only, so they never win an ordinary implementation auction.
+  The type travels with
   the ticket at dispatch and adds working instructions for that discipline to the builder
   prompt, the same way for every provider lane. A ticket's detail view shows which type
   built it, and the pin selector labels each agent with its type.
@@ -174,6 +193,12 @@ the event log (`agent.registered`, `agent.type_changed`, `agent.hook_added`,
   or type applies from its next dispatch, and tickets already in flight keep the gates they
   started with. They merge into the gate only on the copy handed to workers, so the ticket's
   stored acceptance stays as the human wrote it.
+- To prepare shared runtime services, declare them in `.agent-tracker.json`. The
+  **Environment operator** interprets health evidence and coordinates dependent tickets;
+  the deterministic supervisor—not the model—runs the approved start command. Agent hooks
+  remain useful for ticket-local setup and verification. Installing software, changing
+  machine permissions/security, destroying volumes, or stopping unrelated processes remains
+  a human gate.
 - Types and hooks apply when a ticket goes to a registered agent through the marketplace
   auction or a pin. The default dispatch (marketplace off, no pin) uses the built-in
   builder, which has neither.
@@ -375,7 +400,23 @@ generated/ignored directories do not count as repairs. Workers may reproduce onl
 shell-inert deterministic check commands already authorized by ticket acceptance; setup
 and all final verification remain harness-owned. The default limit is three repair/verify cycles so chained tooling failures can
 be fixed while remaining bounded. Set `AGENT_TRACKER_RECOVERY_CYCLES=0` to disable it
-or choose another bounded value. Transient provider failures (timeouts, 429/5xx,
+or choose another bounded value.
+
+A review finding that returns unchanged after the next worker pass goes straight to a human.
+"Unchanged" means its EVIDENCE lines cite only files already cited, or, without evidence,
+it has the same finding headings. Another pass would not move the reviewer: typically
+the requirement is one no agent can meet, or a decision is in dispute. When that worker
+made no repository change, the harness skips the duplicate reviewer call entirely.
+
+Deterministic CI failures have the same circuit breaker. Their normalized command output
+is fingerprinted in the execution zone; timestamps, process ids, workspace roots and line
+numbers do not make an unchanged failure look new. The first failure gets one worker retry.
+If that retry produces the same failure, the ticket escalates without another worker,
+reviewer, or recovery pass. A successful gate or human requeue clears the fingerprint.
+
+Builders also know they are offline, and the planner never makes a goal require an
+external asset. The default builder model follows the ticket's difficulty (easy → Haiku,
+medium → Sonnet 5, hard → Opus 5); a higher risk level can only raise it. Transient provider failures (timeouts, 429/5xx,
 connection resets) retry on their own separate cap (`AGENT_TRACKER_INFRA_RETRIES`,
 default 3, reset per completed build) and never consume `budget.attempts` — attempts
 are reserved for work that was actually built and judged by CI/review, so a flaky

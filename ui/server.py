@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover
 from orchestrator import orchestrator as orch  # noqa: E402
 from orchestrator import (agent_profiles, backends, calibrate, cancellation, codex_live,
                           context, dispatcher, ollama_live, planner, pool, projects,
-                          runners, sandbox)  # noqa: E402
+                          runners, sandbox, services)  # noqa: E402
 
 DSN = orch.DSN
 INDEX_PATH = Path(__file__).parent / "index.html"
@@ -135,6 +135,9 @@ def snapshot(conn) -> dict:
         human_queue = cur.fetchall()
         cur.execute("select count(*)::int as events from events")
         counts = {"events": cur.fetchone()["events"]}
+        cur.execute("""select distinct spec->>'repo' as repo from tickets
+                       where spec->>'repo' is not null order by repo""")
+        repos = [row["repo"] for row in cur.fetchall()]
         cur.execute("""select e.id, e.title, e.spec->>'goal' as goal,
                               count(c.id)::int as total,
                               count(c.id) filter (where c.state = 'done')::int as done,
@@ -149,11 +152,12 @@ def snapshot(conn) -> dict:
     health = {"ollama": ollama_live.health()}
     if codex_used:
         health["codex"] = codex_live.health()
+    environments = [env for repo in repos if (env := services.environment(repo))["configured"]]
     return {"tickets": tickets, "events": events, "spend_total": spend,
             "agents": agents, "human_queue": human_queue, "counts": counts,
             "epics": epics, "building": sorted(live),
             "running": _run_state["sim"] or bool(live), "running_label": label,
-            "market": orch.MARKET, "health": health,
+            "market": orch.MARKET, "health": health, "environments": environments,
             "agent_catalog": agent_profiles.catalog()}
 
 
@@ -245,6 +249,49 @@ def pick_folder() -> dict:
         return {"path": path or None}
     finally:
         _pick_lock.release()
+
+
+def start_environment(conn, data: dict) -> dict:
+    """Human-gated start of the services declared by a project already on the board."""
+    requested = (data.get("repo") or "").strip()
+    if not requested:
+        raise ValueError("repo is required")
+    repo = str(Path(requested).expanduser().resolve())
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("""select 1 from tickets where spec->>'repo' = %s limit 1""", (repo,))
+        if cur.fetchone() is None:
+            raise ValueError("the requested repository is not attached to this board")
+        cur.execute(
+            """insert into events (ticket_id, kind, payload, actor)
+               values (null, 'environment.start_requested', %s::jsonb, 'human:ui')""",
+            (json.dumps({"repo": repo}),),
+        )
+    conn.commit()
+    try:
+        result = services.start_all(repo)
+    except (services.ServiceFailure, ValueError) as exc:
+        code = getattr(exc, "code", "configuration_schema")
+        service_id = getattr(exc, "service_id", "environment")
+        detail = getattr(exc, "detail", str(exc))
+        with conn.cursor() as cur:
+            cur.execute(
+                """insert into events (ticket_id, kind, payload, actor)
+                   values (null, 'environment.start_failed', %s::jsonb,
+                           'system:service-supervisor')""",
+                (json.dumps({"repo": repo, "service": service_id,
+                             "code": code, "detail": detail[-1500:]}),),
+            )
+        conn.commit()
+        raise ValueError(str(exc)) from exc
+    with conn.cursor() as cur:
+        cur.execute(
+            """insert into events (ticket_id, kind, payload, actor)
+               values (null, 'environment.ready', %s::jsonb,
+                       'system:service-supervisor')""",
+            (json.dumps({"repo": repo, "services": [item["id"] for item in result]}),),
+        )
+    conn.commit()
+    return {"repo": repo, "services": result}
 
 
 def git_init(folder: Path) -> None:
@@ -374,17 +421,20 @@ def create_agent(conn, data: dict) -> str:
     if base:                                    # per-agent OpenAI-compatible endpoint
         reputation["base_url"] = base
     specialty = agent_profiles.normalize_specialty(data.get("specialty"))
+    role = agent_profiles.agent_role(specialty)
     with conn.cursor() as cur:
         # Re-registering keeps the agent's hooks: they are operator gates, not profile.
         cur.execute(
             """insert into agents (id, role, model, reputation, active, specialty)
-               values (%s, 'builder', %s, %s::jsonb, true, %s)
+               values (%s, %s, %s, %s::jsonb, true, %s)
                on conflict (id) do update
-                 set model = excluded.model, reputation = excluded.reputation, active = true,
+                 set role = excluded.role, model = excluded.model,
+                     reputation = excluded.reputation, active = true,
                      specialty = excluded.specialty""",
-            (aid, model, json.dumps(reputation), specialty))
+            (aid, role, model, json.dumps(reputation), specialty))
         _agent_event(cur, "agent.registered", aid,
-                     {"model": model, "specialty": specialty, "base_url": base or None})
+                     {"model": model, "role": role, "specialty": specialty,
+                      "base_url": base or None})
     conn.commit()
     # The API key is never stored in the DB — it's read from this env var (or the
     # global AGENT_TRACKER_OPENAI_KEY). Tell the operator which one to set.
@@ -415,7 +465,7 @@ def delete_agent(conn, aid: str) -> None:
 
 
 def _locked_agent(cur, aid: str) -> dict:
-    cur.execute("select id, specialty, hooks from agents where id = %s for update", (aid,))
+    cur.execute("select id, role, specialty, hooks from agents where id = %s for update", (aid,))
     row = cur.fetchone()
     if row is None:
         raise ValueError(f"no such agent: {aid}")
@@ -427,12 +477,14 @@ def update_agent(conn, data: dict) -> dict:
     given; the new one applies from the agent's next dispatch."""
     aid = (data.get("id") or "").strip()
     specialty = agent_profiles.normalize_specialty(data.get("specialty"))
+    role = agent_profiles.agent_role(specialty)
     with conn.cursor(row_factory=dict_row) as cur:
         row = _locked_agent(cur, aid)
-        if row["specialty"] != specialty:
-            cur.execute("update agents set specialty = %s where id = %s", (specialty, aid))
+        if row["specialty"] != specialty or row.get("role") != role:
+            cur.execute("update agents set role = %s, specialty = %s where id = %s",
+                        (role, specialty, aid))
             _agent_event(cur, "agent.type_changed", aid,
-                         {"from": row["specialty"], "to": specialty})
+                         {"from": row["specialty"], "to": specialty, "role": role})
     conn.commit()
     return {"id": aid, "specialty": specialty}
 
@@ -1255,6 +1307,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, **calibrate_agent(conn, qs.get("id", [""])[0])})
                 elif path == "/api/pickfolder":
                     self._json({"ok": True, **pick_folder()})
+                elif path == "/api/environment/start":
+                    self._json({"ok": True, **start_environment(conn, self._body())})
                 elif path == "/api/market":
                     orch.MARKET = qs.get("on", ["0"])[0] == "1"
                     self._json({"ok": True, "market": orch.MARKET})

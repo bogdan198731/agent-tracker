@@ -366,6 +366,18 @@
   .agent-row .calst.bad { color: var(--red); }
   .agent-row .calst.run { color: var(--purple); animation: calp 1.2s ease-in-out infinite; }
   .agent-row.untrusted .bar i { opacity: .3; }
+  .env-project { padding: 7px 0; border-bottom: 1px solid #1e232e; }
+  .env-project:last-child { border-bottom: 0; }
+  .env-head, .env-service { display: flex; align-items: center; gap: 7px; }
+  .env-head { margin-bottom: 5px; }
+  .env-repo { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--muted); font-size: 11px; }
+  .env-service { padding: 3px 0; font-size: 12px; }
+  .env-service .detail { min-width: 0; flex: 1; color: var(--muted); overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  .env-dot { font-size: 11px; color: var(--red); }
+  .env-dot.ok { color: var(--green); }
+  .env-start { padding: 4px 7px; font-size: 10px; }
   .empty { color: var(--faint); font-size: 12px; font-style: italic; }
   form input, form textarea, form select {
     width: 100%; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
@@ -489,6 +501,11 @@
       <div class="feed" id="feed"></div>
     </div>
     <div class="panel">
+      <h2>Environment</h2>
+      <div class="hint">Declared project services are checked before any worker spends model budget.</div>
+      <div id="environment"><div class="empty">no service contracts on this board</div></div>
+    </div>
+    <div class="panel">
       <h2>Cost analytics</h2>
       <div id="costs"><div class="empty">no spend recorded yet</div></div>
     </div>
@@ -504,7 +521,8 @@
   <div class="ascreen-head">
     <div>
       <h2>Agents</h2>
-      <p class="hint">The registered builders that bid for and build tickets. An agent's
+      <p class="hint">The registered workers available for ticket assignments. Builder
+        types bid for implementation work; environment operators run only when pinned. An agent's
         <b>type</b> gives it working instructions for its discipline. Its <b>hooks</b> are
         commands the harness runs as extra gates on every ticket it builds. Both apply when a
         ticket goes to the agent through the marketplace auction or a pin.</p>
@@ -542,7 +560,7 @@
           </div>
           <label class="fld">command<input id="hk-run" placeholder="e.g. npm run lint -- --max-warnings 0"></label>
           <div class="hint" id="hk-when-desc"></div>
-          <div class="hint">One command per hook, run without a shell in the ticket's sandbox (no &amp;&amp;, pipes or redirects).</div>
+          <div class="hint">One pre-approved command per hook, run without a shell in the ticket's sandbox (no &amp;&amp;, pipes or redirects). For an environment operator, use a Before work hook such as <code>docker compose up -d</code>; permission changes and destructive commands still require a human gate.</div>
           <button class="primary" onclick="addHook()">Add hook</button>
           <div class="msg" id="hk-msg"></div>
         </div>
@@ -571,13 +589,14 @@
   <div class="modal narrow" onclick="event.stopPropagation()">
     <button class="modal-x" onclick="closeRegister()" aria-label="close">&times;</button>
     <h2 class="dialog-title">Register agent</h2>
-    <div class="hint">The agent bids in the marketplace auction and can be pinned to tickets. Its API key is never stored: set the environment variable shown after registering.</div>
+    <div class="hint">Builder types bid in the marketplace; environment operators are pin-only. API keys are never stored: set the environment variable shown after registering.</div>
     <form onsubmit="return false">
       <label class="fld">id<input id="ag-id" placeholder="e.g. ui-designer-1" maxlength="40"></label>
       <label class="fld">type<select id="ag-type"></select></label>
       <label class="fld">model<input id="ag-model" placeholder="Model" list="ag-models"></label>
       <datalist id="ag-models">
         <option value="codex"></option>
+        <option value="claude-opus-5"></option>
         <option value="claude-opus-4-8"></option>
         <option value="claude-sonnet-5"></option>
         <option value="claude-haiku-4-5-20251001"></option>
@@ -829,6 +848,9 @@ function render(d){
     else if(kind==="agent.hook_added") detail = `hook added: ${p.hook?.run||""}`;
     else if(kind==="agent.hook_removed") detail = `hook removed: ${p.hook?.run||""}`;
     else if(kind==="agent.removed") detail = "agent removed";
+    else if(kind==="environment.start_requested") detail = "approved services start requested";
+    else if(kind==="environment.ready") detail = `environment ready: ${(p.services||[]).join(", ")}`;
+    else if(kind==="environment.start_failed") detail = `environment failed (${p.code||"unknown"}): ${p.service||"service"}`;
     else if(kind==="ticket.tests_authored")
       detail = `acceptance tests written first: ${(p.files||[]).join(", ")}${p.red_before_build===false?" (already passing)":""}`;
     else if(kind==="ticket.tests_skipped") detail = `acceptance tests skipped: ${p.reason||""}`;
@@ -839,6 +861,20 @@ function render(d){
       <span class="tk">${esc(e.ticket_id||p.agent||"")}</span><span class="k ${kc}">${esc(detail)}</span></div>`;
   }).join("") || `<div class="empty">no events yet — load a demo</div>`);
   if(evs.length) prevSeq = evs[0].seq;
+
+  // declared project services — deterministic host admission before model work
+  setHTML($("#environment"), (d.environments||[]).map(env=>{
+    const repoName = String(env.repo||"").replace(/\\/g,"/").split("/").filter(Boolean).pop() || env.repo;
+    const items = (env.services||[]).map(s=>`<div class="env-service" title="${esc(s.detail||"")}">
+      <span class="env-dot${s.healthy?" ok":""}">●</span><b>${esc(s.id)}</b>
+      <span class="detail">${esc(s.healthy?"ready":(s.code||s.detail||"unavailable"))}</span></div>`).join("");
+    const failed = env.error || (env.services||[]).some(s=>s.required && !s.healthy);
+    return `<div class="env-project"><div class="env-head">
+      <span class="env-dot${env.healthy?" ok":""}">●</span>
+      <span class="env-repo" title="${esc(env.repo||"")}">${esc(repoName)}</span>
+      ${failed?`<button class="env-start" onclick="startEnvironment(${jsArg(env.repo)})">Start approved services</button>`:""}
+      </div>${env.error?`<div class="why">${esc(env.code||"configuration_schema")}: ${esc(env.error)}</div>`:items}</div>`;
+  }).join("") || `<div class="empty">no service contracts on this board</div>`);
 
   // agents (admin roster + live reputation bars + calibration)
   setHTML($("#agents"), (d.agents||[]).map(a=>{
@@ -1004,13 +1040,15 @@ function stuckReason(t, events){
   const ex = t.execution||{}, sp = t.spec||{};
   const latest = match => { for(let i=events.length-1; i>=0; i--) if(match(events[i])) return events[i]; return null; };
   const noteInto = to => latest(e=>e.kind==="ticket.state_changed" && e.payload && e.payload.to===to && e.payload.note)?.payload.note;
-  if(t.state==="escalated") return {tone:"orange", title:"Why it needs you",
+  const circuitOpen = ex.repeat_blocker || ex.repeat_rejection || ex.nonrecoverable_blocker;
+  if(t.state==="escalated") return {tone:"orange", title:circuitOpen ? "Automatic retries stopped" : "Why it needs you",
     headline: ex.human_stopped ? "Stopped by a human. The sandbox is preserved; re-queue to resume from it."
                                : (noteInto("escalated") || "Escalated for a human decision."),
-    detail: ex.recovery_notes || ex.recovery_issue || ""};
-  if(t.state==="blocked") return {tone:"red", title:"Recovery in progress",
+    detail: ex.recovery_notes || ex.recovery_issue || ex.last_blocker_text || ""};
+  if(t.state==="blocked") return {tone:"red", title:circuitOpen ? "Retry circuit breaker" : "Recovery in progress",
     headline: noteInto("blocked") || String(ex.recovery_issue||"").split("\n")[0]
-              || "A recovery agent is repairing this ticket.", detail: ex.recovery_issue || ""};
+              || "A recovery agent is repairing this ticket.",
+    detail: ex.recovery_issue || ex.last_blocker_text || ""};
   if(t.state==="draft"){
     if(sp.ui_review_pending) return {tone:"slate", title:"Held in draft",
       headline:"A UI decision is pending: record a visual direction or confirm no UI changes below.", detail:""};
@@ -1542,6 +1580,13 @@ async function postJSON(path, body){
   return r.json().catch(()=>({ok:false, error:"server error"}));
 }
 function say(id, ok, text){ const m = document.getElementById(id); m.className = "msg "+(ok?"ok":"err"); m.textContent = text; }
+
+window.startEnvironment = async repo => {
+  if(!window.confirm(`Start the approved services declared by ${repo}?\nOnly commands in .agent-tracker.json will run.`)) return;
+  const j = await postJSON("/api/environment/start", {repo});
+  if(!j.ok) window.alert(`Could not start the environment: ${j.error||"unknown error"}`);
+  tickPoll();
+};
 
 window.saveAgentType = async () => {
   if(!selectedAgent) return;

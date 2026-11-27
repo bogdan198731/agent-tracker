@@ -223,6 +223,12 @@ def decomposition_prompt(goal: str, repo: str | None = None, max_tickets: int = 
         '- With two or more slices, the last ticket is the "integration" ticket. It depends '
         "on every slice, owns the remaining wiring, and its goal states the complete user "
         "journey that must work end to end.\n"
+        "- Agents work OFFLINE in a sandbox: no internet, no downloads, no accounts or API "
+        "keys. Every goal must be achievable by editing files and running the project's own "
+        "tools. When a decision calls for external assets (licensed art, tilesets, fonts, "
+        "sounds) or services, the goal asks for a generated placeholder the code can swap "
+        "later and says the real asset is a human follow-up; never make a goal require the "
+        "real asset.\n"
         + new_project_rule
         + f"\nReturn ONLY a JSON array (no prose, no markdown) of at most {max_tickets} "
         'tickets. Each element is an object: {"kind": "foundation"|"slice"|"integration", '
@@ -248,6 +254,11 @@ def parse_plan(text: str) -> list[dict]:
     return plan
 
 
+def _kind(value) -> str:
+    kind = _norm(str(value or ""))
+    return kind if kind in KINDS else "slice"
+
+
 def _shape(proposed: list[dict], bootstrap: set[str]) -> list[dict]:
     """Enforce the plan shape: foundation first, slices, integration last.
 
@@ -256,7 +267,7 @@ def _shape(proposed: list[dict], bootstrap: set[str]) -> list[dict]:
     ten layered tickets each passed while the game they formed was never wired. So
     every ticket waits for the foundation that settles those contracts, and one
     integration ticket, which waits for every slice, owns the whole journey."""
-    tickets = [dict(p, kind=p.get("kind") if p.get("kind") in KINDS else "slice") for p in proposed]
+    tickets = [dict(p, kind=_kind(p.get("kind"))) for p in proposed]
     if bootstrap and not any(t["kind"] == "foundation" for t in tickets):
         # an older-style scaffold ticket (unblocked, owning a bootstrap file) is the foundation
         for t in tickets:

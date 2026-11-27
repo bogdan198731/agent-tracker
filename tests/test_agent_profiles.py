@@ -25,7 +25,13 @@ class Types(unittest.TestCase):
     def test_labels_normalize_to_keys(self):
         self.assertEqual(ap.normalize_specialty("UI designer"), "ui_designer")
         self.assertEqual(ap.normalize_specialty("backend"), "backend")
+        self.assertEqual(ap.normalize_specialty("sys admin"), "environment_operator")
+        self.assertEqual(ap.normalize_specialty("sysadmin"), "environment_operator")
         self.assertEqual(ap.normalize_specialty(None), "generalist")
+
+    def test_environment_operators_are_pin_only(self):
+        self.assertEqual(ap.agent_role("environment_operator"), "operator")
+        self.assertEqual(ap.agent_role("devops"), "builder")
 
     def test_unknown_type_is_refused(self):
         with self.assertRaises(ValueError):
@@ -47,7 +53,20 @@ class Types(unittest.TestCase):
         catalog = ap.catalog()
         self.assertIn({"id": "backend", "label": "Backend developer",
                        "description": ap.SPECIALTIES["backend"][1]}, catalog["specialties"])
+        self.assertIn({"id": "environment_operator", "label": "Environment operator",
+                       "description": ap.SPECIALTIES["environment_operator"][1]},
+                      catalog["specialties"])
         self.assertEqual([t["id"] for t in catalog["hook_triggers"]], ["before_work", "after_build"])
+
+    def test_environment_operator_prompt_keeps_host_changes_gated(self):
+        ticket = {"id": "OPS-1", "title": "Start project services", "acceptance": [],
+                  "spec": {"goal": "start Docker services", "files": []},
+                  "execution": {"specialty": "environment_operator", "feedback": []}}
+        with mock.patch("orchestrator.context.for_prompt", return_value=""):
+            prompt = agents_live.builder_prompt(ticket)
+        self.assertIn("runtime prerequisites", prompt)
+        self.assertIn("operator-configured Before work hooks", prompt)
+        self.assertIn("without a human gate", prompt)
 
 
 class HookValidation(unittest.TestCase):
@@ -206,6 +225,14 @@ class AdminApi(unittest.TestCase):
         self.assertEqual(insert[-1], "ui_designer")
         self.assertEqual(cur.events()[0][0], "agent.registered")
 
+    def test_registering_an_environment_operator_excludes_it_from_builder_auctions(self):
+        cur = _AgentCur()
+        server.create_agent(_conn(cur), {"id": "environment-1", "model": "codex",
+                                         "specialty": "sys admin"})
+        insert = next(p for s, p in cur.calls if s.startswith("insert into agents"))
+        self.assertEqual((insert[1], insert[-1]), ("operator", "environment_operator"))
+        self.assertEqual(cur.events()[0][1]["role"], "operator")
+
     def test_an_unknown_type_is_a_bad_request(self):
         with self.assertRaises(ValueError):
             server.create_agent(_conn(_AgentCur()), {"id": "x", "model": "m", "specialty": "wizard"})
@@ -237,12 +264,15 @@ class AdminApi(unittest.TestCase):
                                      "a", "nope")
 
     def test_type_changes_are_audited_only_when_they_change(self):
-        cur = _AgentCur(row={"id": "a", "specialty": "backend", "hooks": []})
+        cur = _AgentCur(row={"id": "a", "role": "builder", "specialty": "backend", "hooks": []})
         server.update_agent(_conn(cur), {"id": "a", "specialty": "backend"})
         self.assertEqual(cur.events(), [])
-        server.update_agent(_conn(cur), {"id": "a", "specialty": "ui_designer"})
+        server.update_agent(_conn(cur), {"id": "a", "specialty": "environment_operator"})
         self.assertEqual(cur.events()[0], ("agent.type_changed",
-                                           {"agent": "a", "from": "backend", "to": "ui_designer"}))
+                                           {"agent": "a", "from": "backend",
+                                            "to": "environment_operator", "role": "operator"}))
+        update = next(p for s, p in cur.calls if s.startswith("update agents set role"))
+        self.assertEqual(update, ("operator", "environment_operator", "a"))
 
     def test_unknown_agent_is_a_bad_request(self):
         with self.assertRaises(ValueError):
